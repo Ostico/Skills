@@ -1,6 +1,10 @@
 .*
 !.git*
 __pycache__/
+# Run logs of local-test-writer and local-code-writer: they name the projects the runs were
+# measured on, so they stay local.
+local-*/references/findings.local.md
+local-*/references/findings.md
 # local-review: project configs and eval cases name the projects they are measured on.
 local-review/projects/*.toml
 !local-review/projects/example.toml
