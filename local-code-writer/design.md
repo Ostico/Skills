@@ -60,7 +60,8 @@ second, prefill included.
 
 - Writing tests. That is `local-test-writer`, or Claude, or the user.
 - Planning the task. Claude plans it before the skill starts.
-- A loop of reasoner runs. Every run, the next group or a retry, needs the user's go.
+- A loop of reasoner runs with no check between them: Claude checks each run before the next
+  group or a retry.
 - Code review by the local model.
 
 ## Anti-goals
@@ -68,7 +69,7 @@ second, prefill included.
 These would make the skill a failure even if the code turned green:
 - The model changes a test to make it pass.
 - Claude spends more tokens fixing the model's code than it would spend writing the code.
-- A second run starts without the user's go.
+- Two runs load a model on the GPU at the same time.
 - Code that no test asks for: every new line must be covered by a test.
 
 ## Prerequisite: every idea of the plan has a RED test
@@ -121,10 +122,10 @@ source code or fewer.
       that group's RED test files, the sources the code imports and the files earlier runs
       wrote go in `--read`. The group's source files go in `--write`; the test files stay out
       of `--write`, so the guard fails the run if the model edits one.
-   2. Get the user's go for the run (it takes the GPU), naming the backend, the model, the
-      window and the group. Run the reasoner once. aider's own test loop stays off
-      (`--no-auto-test`, as the runner already sets it): each retry would be another reasoner
-      turn.
+   2. Start the run, naming the backend, the model, the window and the group: it waits for
+      its turn on the GPU and starts by itself when the GPU is free. Run the reasoner once.
+      aider's own test loop stays off (`--no-auto-test`, as the runner already sets it): each
+      retry would be another reasoner turn.
    3. Check the run: that group's tests, the type checker and the linter on its files.
    4. When the group's tests are green: Claude reviews its diff, then moves to the next group.
    5. When they are not green: Claude evaluates and recommends (section below), then waits.
@@ -180,7 +181,7 @@ again. When Claude finishes a group, the next group can still go to the local mo
 
 ## Constraints
 
-- A run takes the GPU: the user's go for each run, never carried over from an earlier one.
+- A run takes the GPU: it waits for its turn (`scripts/gpu_turn.sh`), with no one to ask.
 - A run always goes to its end: never stop, kill or restart it.
 - The skill stays generic: no project names in its rules; they go in its findings only.
 - Every file of the skill is in English, with no em-dash character.
@@ -190,7 +191,7 @@ again. When Claude finishes a group, the next group can still go to the local mo
 
 - The skill covers the GREEN step only.
 - The RED tests must cover every idea, hypothesis and assertion of the plan before the run.
-- Small runs, one per group of files, each checked before the next; one reasoner run per go.
+- Small runs, one per group of files, each checked before the next; one reasoner run per brief.
 - After a failed run the user decides; the size of the fix is the only criterion for the
   recommendation.
 - On a small task the skill says plainly that Claude should write it.
@@ -229,8 +230,8 @@ copy of the runner tools, cut down to the GREEN step, in `local-code-writer/scri
   test file and a run without `--test-cmd` (exit 2), and reports "tests still failing" when the
   test command fails;
 - shared files, copied as they are: `apply_blocks.py`, `aider_entry.py`, `ds4_server.sh`,
-  `follow_run.sh`, `install_lmw_log.sh` (installs `lmw-log`), `testnames.py`, `lang/js.sh`,
-  `lang/php.sh`;
+  `follow_run.sh`, `gpu_turn.sh` (the GPU queue), `install_lmw_log.sh` (installs `lmw-log`),
+  `testnames.py`, `lang/js.sh`, `lang/php.sh`, `lang/py.sh`;
 - `sync_shared.sh`, the sync script (below).
 
 Backend and agent: ds4 and aider only, the only measured pair for code. Ollama and pi can come
@@ -241,6 +242,8 @@ both skills. `ds4_server.sh` takes the state folder from the name of the skill f
 in, so the same file works in both skills; `follow_run.sh` reads both state folders. The ds4 server itself is
 shared: `ds4_server.sh` uses a server that already answers and leaves it running, and a
 runner's EXIT trap stops only the server its own `up` started (`down --only-started`).
+The GPU is shared too: `gpu_turn.sh` keeps one queue for the runs of both skills
+(`~/.local/state/local-writer-gpu`).
 
 The cost of the copy is drift: a fix to a shared file must reach both skills. Example: the
 `apply_blocks.py` fix of 2026-11-13 would have been needed in both. `sync_shared.sh` is in

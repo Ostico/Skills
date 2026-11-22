@@ -39,7 +39,7 @@ Follow the local model while it runs:
 ```
 
 When `command -v lmw-log` finds nothing, add the line that installs it (Step 1). Add the
-the server's log too: the runner prints its path on the `ds4 log:` line, or
+server's log too: the runner prints its path on the `ds4 log:` line, or
 `bash ~/.claude/skills/local-code-writer/scripts/ds4_server.sh log` finds it, whichever skill started the
 server. Its speed lines are only there.
 
@@ -72,6 +72,7 @@ bash $S/ds4_server.sh down                      # it holds about 48 GiB until st
 `up` starts `ds4-server` with `--ctx 131072` on port 8000, waits until `/v1/models` answers
 (under a minute) and prints the memory plan. It leaves a server already answering as it is,
 and refuses when an Ollama model of 2 GB or more is loaded or another process holds the port.
+The runner never meets that refusal in normal use: it waits for such a model to unload first.
 
 - The window is the server's `--ctx`, fixed when it starts. The runner's `--num-ctx` must be
   the same number; the runner checks it against the `context_length` the server reports.
@@ -85,10 +86,16 @@ and refuses when an Ollama model of 2 GB or more is loaded or another process ho
   reports both as findings. Keep the brief and the `--read` files well under the window: the
   reasoner's thinking needs room.
 
-A run takes the GPU and about 48 GB, often for 5 to 40 minutes. Before a run, check what is
-loaded: `ollama ps`, `pgrep -lx ds4-server`, `lsof -iTCP:8000 -sTCP:LISTEN`. When `up` refuses
-because a large Ollama model is loaded, ask the user before stopping it (`ollama stop
-<model>`).
+A run takes the GPU and about 48 GB, often for 5 to 40 minutes. The runner takes its turn on
+the GPU by itself (`scripts/gpu_turn.sh`), with no one to ask. It queues behind the other runs
+of both skills, then waits while a ds4 server starts or answers another client, and while
+Ollama holds a model of 2 GB or more. Ollama unloads such a model after its keep-alive (5
+minutes by default). The run starts the moment the GPU is free. While it waits, its stage reads
+`waiting for the GPU: <reason>`; `bash scripts/gpu_turn.sh status` shows the queue and what
+holds the GPU. A model Ollama keeps with no expiry (`ollama ps` says `Forever`) keeps the run
+waiting: tell the user. The checks that need no GPU (arguments, `--test-dir`, the commands) run
+before the wait, so a wrong argument stops the run at once. A server on another machine
+(`OPENAI_API_BASE` not on `127.0.0.1` or `localhost`) uses its own GPU: the run takes no turn.
 
 ## Step 2: Check that the RED tests cover the whole plan
 
@@ -109,9 +116,12 @@ import. Whoever wrote the tests (another skill, Claude or the user), check this 
    exist.
 3. Run the RED tests. Each one must fail on the missing code. A test that passes already, or
    fails on a syntax error or a wrong import, goes back to whoever wrote it.
-4. Grep the existing tests for each signature, field or behaviour the task changes. An old test
-   that the task will break goes to the user now, with the change it needs; the model may not
-   touch it.
+4. Grep the existing tests for each signature, field or behaviour the task changes. For a
+   behaviour, write down the input that triggers it and grep for that input, not only for the
+   changed names and messages. Example: the task makes `open(id)` on an item already open do
+   nothing; grep for tests that open the same item twice, not only for `open` or its new
+   message. An old test that the task will break goes to the user now, with the change it
+   needs; the model may not touch it.
 
 Line and branch coverage cannot be measured before the code exists; Step 7 measures it.
 
@@ -127,6 +137,10 @@ or fewer, write to the user, in these words: "It is better that Claude writes th
 the estimate: the source lines and files, and Claude's tokens for each path. Then wait for the
 user's choice. Over the threshold, give the same estimate and go on.
 
+The threshold rests on one measured small task. A larger one, about 260 source lines in 4
+groups, took about 34 minutes of GPU against 4 briefs of 3 to 6 KB and 4 reviews. Step 9
+records the same numbers for each task, so the threshold can be checked against them.
+
 ## Step 4: Split the task into groups
 
 Split the task's source files into groups of one or two files each, in dependency order: a file
@@ -140,18 +154,17 @@ store) and `src/cli.ts` (imports api). Groups: 1 `src/types.ts` and `src/store.t
 
 ## Step 5: For each group, in order
 
-Each group goes through the same four steps: write its brief, get the user's go, run the
-reasoner once, check the run. The next group's brief starts only when this group's tests, type
-check and lint are green, because the next group reads the files this one wrote. One type error
+Each group goes through the same four steps: write its brief, wait for the GPU (the runner
+does it), run the reasoner once, check the run. The next group's brief starts only when this
+group's tests, type check and lint are green, because the next group reads the files this one
+wrote. One type error
 may stay: a group that changes a signature breaks its caller until a later group writes that
 caller. Name that error in the brief's facts (file and message), and accept that one error
 only; any other one stops the next brief.
 
-Example: group 3 adds `prompt` and `check` to `tools/index.ts`; `index.ts`, written by group 4,
-fails the type check on the missing fields until group 4 runs. Group 3 is green with that one
-error. When the user
-gives one go for "the code", tell the user it covers the first run only, and ask again before
-each next run.
+Example: with the groups of Step 4, group 2 adds a required parameter to a function of
+`src/api.ts`; `src/cli.ts` calls it and is written by group 3, so it fails the type check on
+the missing argument until group 3 runs. Group 2 is green with that one error.
 
 ### 5.1 Write the brief
 
@@ -169,6 +182,12 @@ the comment goes before the run:
 - `{{LANGUAGE_RULES}}`: the project's style or language rules for this code, or nothing;
 - `{{STYLE_FILE}}`: one source file in the house style.
 
+When `{{PER_FILE}}` adds or moves a check (a guard, a refusal, an early return), name the check
+right before it and the one right after it, and confirm that order against the existing tests
+of that code. The model writes the order the brief gives, a wrong one too. Example: a new "same
+item" check placed before an existing "busy" refusal answers a busy caller with success, and the
+old tests of the busy case fail.
+
 Pass with `--read`: the plan section, the group's test files, the sources the code imports, the
 files earlier groups wrote and the style file. Never pass a test file with `--write`: the
 runner refuses it (exit 2), so the model cannot change a test to make it pass. It refuses a
@@ -178,10 +197,12 @@ change it yourself before the run. The same holds for test support whose types f
 the group changes (a fake built from an interface the group extends): update it before the
 run, or the group's tests fail on the fake.
 
-### 5.2 Get the user's go
+### 5.2 Wait for the GPU
 
-A run takes the GPU. Ask the user's go for each run, never carried over from an earlier one.
-Name the backend (ds4), the model alias, the window and the group.
+No go to ask: start the run of 5.3 as soon as the brief is ready. The runner waits for its turn
+on the GPU and starts the model by itself (Step 1). Tell the user the backend (ds4), the model
+alias, the window and the group. A run that waits shows the reason in its stage; it is no
+failure, so leave it waiting.
 
 ### 5.3 Run the reasoner once
 
@@ -194,8 +215,10 @@ bash ~/.claude/skills/local-code-writer/scripts/run_green.sh \
 ```
 
 - `--test-cmd` is required: it runs after the model, and while it fails the report says
-  "tests still failing". `--test-dir` is the folder the commands run in (their working
-  directory), relative to the repo root.
+  "tests still failing". It runs the group's RED tests and every existing test file of the
+  modules the group edits, so an old test that the change breaks fails in this run, not after
+  the last group. `--test-dir` is the folder the commands run in (their working directory),
+  relative to the repo root.
 - The `--read` files must be inside the repo. Keep the brief outside it (for example in
   `~/.local/state/local-code-writer/`), so the run leaves no new file in the project.
 - Run it in the background. Its first lines name `OUT`, the run's folder; take it from the
@@ -226,8 +249,11 @@ ERROR with the line.
    ```
 
    It reports each block as applied, already in the file, or not found.
-3. A "thinking loop" finding: the run wrote no code. Go to Step 6; a retry of the same brief
-   samples another path.
+3. A "thinking loop" finding: the runner stopped the model, often before its answer. A loop
+   often starts after the thinking has drafted the files. When `run.log` holds a complete
+   draft of a file whose block is missing or cut, you may take that draft: write it to the
+   file, check it as in item 4, and say "taken from the thinking" in the run report. With no
+   complete draft, go to Step 6; a retry of the same brief samples another path.
 4. Run the group's tests, the type checker and the linter on its files.
 5. Green: review the diff (`<OUT>/code.diff`; the model's version of each file is in
    `<OUT>/model/`), fix what the review finds, then move to the next group.
@@ -255,7 +281,7 @@ Recommend:
   of 40 minutes.
 
 Show the user both estimates and the recommendation, then wait for the user's choice. A retry
-follows Step 5 like a first run, with its own go; after it fails, evaluate again. When Claude
+follows Step 5 like a first run; after it fails, evaluate again. When Claude
 finishes a group, the next group can still go to the local model.
 
 ## Step 7: Green means
@@ -275,6 +301,16 @@ Two cases are gaps of the RED step, not failures of the model. They do not go to
 - An old test fails because the task changes the behaviour it checks, and the grep of Step 2
   did not find it. Change that test in review, as the plan's behaviour requires, and record it
   as a RED gap.
+
+A review can change the design after the last group: the user takes a decision the plan did not
+have. Example: the review finds that a stuck request locks a user out, and the user moves a
+limit from per user to per session. Then, in this order:
+1. Amend the plan with the decision.
+2. Send the new tests through the RED step, as for a MISSING item in Step 2: the user chooses
+   who writes them.
+3. Size the code change as in Step 6, and recommend a local run (Step 5) or
+   Claude by that size. Wait for the user's choice.
+4. Check Step 7 again on the whole task.
 
 ## Step 8: Report each run
 
@@ -313,6 +349,10 @@ report's numbers, the brief's size, the group's files, and what the fixes had in
 the run teaches something that is not yet a rule in this file or the brief template, add one
 line to `references/lessons.md` too, ending with the entry's date ("(findings <date>)"). The
 lesson line stays generic: names from the project belong in the run log only.
+
+After the last group, add one entry for the task: its source lines and groups, the GPU time of
+all its runs, the size of each brief, the number of reviews, and Claude's tokens for the task
+when the session shows them. Step 3 checks its threshold against these entries.
 
 ## Shared files
 

@@ -14,7 +14,9 @@ For JavaScript and TypeScript tests are matched by name, test(...) and it(...) b
 typographic quotes and runs of spaces in the name read as plain ones, so a name fixed only in
 its quotes is one test, fixed. For PHP (PHPUnit) a test is a method named test* or marked
 #[Test] or @test, from its `function` line to the closing brace at its own indent; matched by
-method name. Tests are compared on their own text, so new tests inserted inside or next to an
+method name. For Python (pytest, unittest) a test is a function or method named test*, with the
+decorators above it, to the end of its indented body; matched by name, or Class::name inside a
+class. Tests are compared on their own text, so new tests inserted inside or next to an
 existing one do not make it changed. Each test is:
   kept       unchanged (whitespace aside);
   fixed      changed, at least half of its lines as the model wrote them (similarity >= 0.5),
@@ -48,14 +50,15 @@ It exits 2, printing this text, on an unknown option, a file that does not exist
 MODEL_FILE that is not under OUT/model/.
 
 --existing prints one line per test of BEFORE_FILE that MODEL_FILE changed or removed
-("existing test changed: <name>"); for a language without a test splitter, the count of the
-lines it changed or removed. With BRIEF, a test its "## Existing tests that change" section
-names (in backticks, anywhere in the section, even wrapped over two lines) is printed as
-"as briefed: ..." instead, and one it names that the model left as it was
-as "briefed change not made: <name>". A mechanical change the section gives by pattern, as
-`old` -> `new` on a line (a rename in every test, say), makes a changed test "as briefed" when
-its lines before the run, with every such replacement made, are the model's lines. The runner
-adds every line but the "as briefed" ones to its Findings.
+("existing test changed: <name>"); for a language without a test splitter, "no test splitter:
+the whole file compared" and the count of the lines it changed or removed. With BRIEF, a test
+its "## Existing tests that change" section names (in backticks, anywhere in the section, even
+wrapped over two lines) is printed as "as briefed: ..." instead, and one it names that the
+model left as it was as "briefed change not made: <name>". A mechanical change the section
+gives by pattern, as `old` -> `new` on a line (a rename in every test, say), makes a changed
+test "as briefed" when its lines before the run, with every such replacement made, are the
+model's lines. The runner adds every line but the "as briefed" and "no test splitter" ones to
+its Findings.
 
 --count-new prints the number of tests in MODEL_FILE that BEFORE_FILE (missing: none) does not
 have, or "n/a" for a language without a test splitter; the runner's test count for PHP.
@@ -95,6 +98,14 @@ def tests(path):
     return splitter(lines)
 
 
+def add_test(found, key, name, block):
+    """Store a test's block under key; the same key twice keeps both, the second numbered."""
+    base, n = key, 2
+    while key in found:
+        key, n = f"{base} #{n}", n + 1
+    found[key] = (name, block)
+
+
 def js_tests(lines):
     """@returns {key: (name, [lines])} for each test(...) or it(...) block."""
     found = {}
@@ -120,10 +131,7 @@ def js_tests(lines):
                 break
             end += 1
         block = [l.strip() for l in lines[i:end] if l.strip()]
-        key, n = norm(name), 2
-        while key in found:  # Same name twice: keep both, numbered.
-            key, n = f"{norm(name)} #{n}", n + 1
-        found[key] = (name, block)
+        add_test(found, norm(name), name, block)
         i = end
     return found
 
@@ -188,15 +196,76 @@ def php_tests(lines):
                     break
                 end += 1
         block = [l.strip() for l in lines[i:end + 1] if l.strip()]
-        key, n = name, 2
-        while key in found:
-            key, n = f"{name} #{n}", n + 1
-        found[key] = (name, block)
+        add_test(found, name, name, block)
+    return found
+
+
+PY_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(test\w*)\s*\(")
+PY_CLASS = re.compile(r"^(\s*)class\s+(\w+)")
+PY_TRIPLE = re.compile(r'"""|\'\'\'')
+PY_STRING = re.compile(r"""("|')(?:\\.|(?!\1).)*\1""")
+
+
+def py_continued(lines):
+    """@returns, per line, True when the line carries on a statement from the lines above: it
+    sits inside an open bracket or a triple-quoted string. Such a line may start at any column,
+    so its indent says nothing."""
+    out, depth, triple = [], 0, None
+    for line in lines:
+        out.append(depth > 0 or triple is not None)
+        rest = line
+        while rest:
+            if triple:  # inside a triple-quoted string: look for its end only
+                end = rest.find(triple)
+                if end < 0:
+                    break
+                rest, triple = rest[end + 3:], None
+                continue
+            hit = PY_TRIPLE.search(rest)
+            code = PY_STRING.sub("", rest if hit is None else rest[:hit.start()])
+            comment = "#" in code
+            code = code.split("#", 1)[0]
+            depth = max(0, depth + sum(code.count(c) for c in "([{")
+                        - sum(code.count(c) for c in ")]}"))
+            if hit is None or comment:
+                break
+            rest, triple = rest[hit.end():], hit.group(0)
+    return out
+
+
+def py_tests(lines):
+    """@returns {key: (name, [lines])} for each pytest or unittest test: a function or method
+    named test*, keyed by its name, or Class::name inside a class (pytest's own id, so two
+    classes can hold a test of the same name). The block takes the decorators above the def
+    line, their arguments over several lines too, and runs to the last line indented deeper
+    than the def."""
+    cont = py_continued(lines)
+    starts = [i for i, text in enumerate(lines) if text.strip() and not cont[i]]  # statement lines
+    indent = {i: len(lines[i]) - len(lines[i].lstrip()) for i in starts}
+    found, classes, deco = {}, [], None  # classes: (indent, name) the line is inside
+    for k, i in enumerate(starts):
+        line = lines[i]
+        classes = [c for c in classes if c[0] < indent[i]]
+        if line.lstrip().startswith("@"):
+            deco = i if deco is None else deco
+            continue
+        start, deco = (i if deco is None else deco), None
+        hit = PY_CLASS.match(line)
+        if hit:
+            classes.append((indent[i], hit.group(2)))
+            continue
+        hit = PY_DEF.match(line)
+        if hit is None:
+            continue
+        end = next((j for j in starts[k + 1:] if indent[j] <= indent[i]), len(lines))
+        block = [text.strip() for text in lines[start:end] if text.strip()]
+        key = "::".join([c[1] for c in classes] + [hit.group(2)])
+        add_test(found, key, key, block)
     return found
 
 
 # Test splitters by language profile name (lang/<name>.sh).
-SPLITTERS = {"js": js_tests, "php": php_tests}
+SPLITTERS = {"js": js_tests, "php": php_tests, "py": py_tests}
 
 
 def before_of(model_file):
@@ -307,6 +376,7 @@ def existing_changed(before_file, model_file, brief=None):
         asked = {key} if f"`{key}`" in section else set()
         other = body(model.get(key))
         if key == WHOLE:
+            out.append("no test splitter: the whole file compared")
             ops = difflib.SequenceMatcher(None, block, other or [], autojunk=False).get_opcodes()
             gone = sum(i2 - i1 for tag, i1, i2, _, _ in ops if tag in ("delete", "replace"))
             if gone:

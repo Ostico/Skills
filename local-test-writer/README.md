@@ -10,13 +10,14 @@ a test that always passes.
 
 ## How to use it
 
-Ask Claude for the RED step of a planned task, or to let a local model write the tests. Claude
-asks for a go before each run, because a run takes the GPU and 36 to 48 GB of memory. While a
-run works, follow it with `lmw-log`, one command for both skills:
+Ask Claude for the RED step of a planned task, or to let a local model write the tests. A run
+takes the GPU and 36 to 48 GB of memory, so it waits for its turn: it queues behind other runs
+and other programs that use the GPU, and starts by itself when the GPU is free. While a run
+works, follow it with `lmw-log`, one command for both skills:
 
 ```bash
 bash ~/.claude/skills/local-test-writer/scripts/install_lmw_log.sh   # once: makes ~/.local/bin/lmw-log
-lmw-log              # the latest run of either skill, live
+lmw-log              # the run that holds the GPU (else the latest), live; the queue first
 ```
 
 Each run writes a folder under `~/.local/state/local-test-writer/runs/` with the brief, the
@@ -26,7 +27,7 @@ model's reply (`run.log`), the tests it wrote (`tests.diff`) and `report.md`.
 
 - `SKILL.md`: the steps Claude follows.
 - `assets/brief-template.md`: the brief each run sends to the model.
-- `references/languages.md`: per-language rules for briefs and reviews (JavaScript, PHP).
+- `references/languages.md`: per-language rules for briefs and reviews (JavaScript, PHP, Python).
 - `references/lessons.md`: the measured lessons, short. Claude reads it first.
 - `references/findings.local.md`: the run log, one dated entry per run. It stays local
   (`.gitignore` keeps it out of the repo), because it names the projects the runs were
@@ -52,11 +53,13 @@ when the other is not installed. These files are shared, in `scripts/`:
   dropped them;
 - `aider_entry.py`: starts aider so it never asks to add a file to the chat;
 - `ds4_server.sh`: starts, stops and checks the local ds4 model server;
-- `follow_run.sh`: follows the latest run of either skill while it works (`lmw-log`);
+- `follow_run.sh`: follows the run that holds the GPU, else the latest run of either skill
+  (`lmw-log`);
+- `gpu_turn.sh`: queues the runs of both skills for the GPU and waits until it is free;
 - `install_lmw_log.sh`: installs `lmw-log`, a link in `~/.local/bin` to this skill's
   `follow_run.sh`;
 - `testnames.py`: tells test files from source files by their names;
-- `lang/js.sh`, `lang/php.sh`: the language profiles of the runner;
+- `lang/js.sh`, `lang/php.sh`, `lang/py.sh`: the language profiles of the runner;
 - `sync_shared.sh`: the sync script itself.
 
 The cost of two copies is drift: a fix made to one copy and not to the other. Example: on

@@ -18,10 +18,16 @@ them; grep it by date.
 | bodies already written as code | 9 | 3544 s | over the window | thinking looped; nothing applied |
 | signatures, SQL and call order per file, greedy | 2 | 4080 s | 96k, stopped | thinking looped; nothing applied |
 | the same brief, sampling on | 2 | 517 s | 9.4k | green first run: tsc, lint, 100% coverage, no fix |
+| the same brief, sampling on, again | 2 | 422 s | 8.2k | green first run; 3 comment lines fixed |
+| per-file edits as bullets, no bodies, sampling on | 2 | 507 s | 11.0k | green first run, no fix |
+| per-file edits, one named type error, sampling on | 2 | 251 s | 4.8k | exactly the brief; the brief's check order was wrong |
+| per-file edits with code fragments, sampling on | 2 | 850 s | 17.0k | green first run, no fix |
 
-Every row but the last ran greedy: aider sent temperature 0 until 2026-11-16, when the runner
-started to send sampling. The last two rows are one brief run both ways: greedy looped for 68
-minutes, sampling on was green in under 9. Measure the others again with sampling on.
+The rows above "the same brief, sampling on" ran greedy: aider sent temperature 0 until
+2026-11-16, when the runner started to send sampling. That brief ran both ways: greedy looped
+for 68 minutes, sampling on was green in under 9. The last four rows are the 4 groups of one
+task, about 260 source lines, 34 minutes of GPU in all. Measure the greedy rows again with
+sampling on.
 
 ## The per-file plan
 
@@ -42,11 +48,15 @@ are about 10 times the tokens of the code: most of them are thinking.
 - That loop, and the one of 2026-11-16 (a 224-line block 34 times, 68 minutes), ran greedy:
   aider sends temperature 0 when the model settings give no `use_temperature`, and ds4 obeys
   it. The runner's loop guard finds both in their `run.log`, and no other loop in 240 logs.
+  Still open: does a brief with the call order spelled out cost thinking that one with
+  signatures, messages and SQL only does not? Measure both at the same sampling
+  (findings 2026-11-16).
+- With sampling on, the code matched the brief in all 4 groups of a task. Every logic error
+  that reached the code came from the brief (a check placed before the refusal it must follow)
+  or from the Step 2 grep (a test that triggered the changed behaviour by its input, and named
+  none of the changed names) (findings 2026-11-17).
 - The guard counts only copies in a row. A first version counted three copies anywhere in the
   turn, and on 2026-11-17 it stopped a healthy run with sampling on in the middle of its
   answer: the thinking drafted the code, reviewed it, drafted it again, and the answer wrote it
   a third time. Copies far apart are a thinking reply's normal shape; a greedy loop puts each
   copy right after the one before (34 times on 2026-11-16).
-  Still open: does a brief with the call order spelled out cost thinking that one with
-  signatures, messages and SQL only does not? Measure both at the same sampling
-  (findings 2026-11-16).

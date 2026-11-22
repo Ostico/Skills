@@ -85,7 +85,8 @@ bash scripts/ds4_server.sh down                      # it holds about 48 GiB unt
 waits until `/v1/models` answers (under a minute) and prints the memory plan (47.6 GiB). It
 leaves a server already answering as it is, and refuses when an Ollama model of 2 GB or more is
 loaded (unless `--stop-ollama`; a small embedding model fits beside it) or another process
-holds the port.
+holds the port. The runner never meets that refusal in normal use: it waits for such a model to
+unload first.
 
 - `/v1/models` lists `qwen3.8-flash-next`, `-chat` and `-reasoner`, not `-nothink`: the server
   still resolves the `-nothink` alias.
@@ -119,18 +120,29 @@ Ollama (the fallback):
 - Before a run, check `ollama list` for the variant itself, not only `ollama ps`: a deleted
   variant was found missing only when the run was due.
 
-A run takes the GPU and 36 to 48 GB for 5 to 20 minutes: get the user's go for each run, and say
-which backend, model and window you will load. A ds4 server and a loaded Ollama model do not
-fit together, nor do two large Ollama models. Before a run check what is loaded:
-`ollama ps`, `pgrep -lx ds4-server`, `lsof -iTCP:8000 -sTCP:LISTEN`. Then, for ds4, in this
-order:
-1. With the user's go for the run, run the runner with `--backend openai --ds4-dir <ds4
-   checkout>` (Step 4): when the server does not answer, the runner starts it with
-   `ds4_server.sh up` (`--ctx` = `--num-ctx`) and stops it when the run ends; a server already
-   answering is used and left running. `--keep-server` keeps a started one for the next run.
-2. When `up` refuses because a large Ollama model is loaded, ask before stopping it
-   (`ollama stop <model>`). The speed lines of a run (`prefill chunk ... avg=`,
-   `decoding ... avg=`) are only in the server's log.
+A run takes the GPU and 36 to 48 GB for 5 to 20 minutes. A ds4 server and a loaded Ollama
+model do not fit together, nor do two large Ollama models. The runner takes its turn on the GPU
+by itself (`scripts/gpu_turn.sh`), with no one to ask:
+- It queues behind the other runs of both skills.
+- It waits while a ds4 server starts or answers another client.
+- A ds4 run also waits while Ollama holds a model of 2 GB or more. Ollama unloads such a model
+  after its keep-alive (5 minutes by default).
+- An Ollama run stops an idle ds4 server, which never unloads by itself; Ollama queues its own
+  requests and swaps an idle model out. That includes a server kept with `--keep-server`.
+- The checks that need no GPU (arguments, `ollama show`, `--test-dir`, the commands) run before
+  the wait, so a wrong argument stops the run at once.
+- A server on another machine (`OPENAI_API_BASE` not on `127.0.0.1` or `localhost`) uses its own
+  GPU: the run takes no turn.
+
+The run starts the moment the GPU is free. While it waits, its stage reads `waiting for the
+GPU: <reason>`, and `bash scripts/gpu_turn.sh status` shows the queue and what holds the GPU. A
+model Ollama keeps with no expiry (`ollama ps` says `Forever`) keeps the run waiting: tell the
+user. When you start a run, tell the user which backend, model and window it loads. For ds4,
+run the runner with `--backend openai --ds4-dir <ds4 checkout>` (Step 4): once it has its turn
+and the server does not answer, it starts it with `ds4_server.sh up` (`--ctx` = `--num-ctx`)
+and stops it when the run ends; a server already answering is used and left running.
+`--keep-server` keeps a started one for the next run. The speed lines of a run (`prefill chunk
+... avg=`, `decoding ... avg=`) are only in the server's log.
 
 ## Step 3: Prepare the brief
 
@@ -158,8 +170,10 @@ section).
   interfaces (its exports and their types, from the plan). Without it the model asked to read
   the missing file and wrote no test.
 - Grep every test file for each signature, field or input shape the task changes: the tests
-  that use it change too. Briefs missed such tests in four tasks; list each one under "Existing
-  tests that change".
+  that use it change too. For a behaviour the task changes, grep for the input that triggers
+  it, not only for the changed names and messages. Example: the task makes `open(id)` on an
+  item already open do nothing; grep for tests that open the same item twice. Briefs missed
+  such tests in four tasks; list each one under "Existing tests that change".
 - Give one way to do each thing, never two options: the model mixed both and argued with
   itself in comments.
 - Tests that share a setup: name the function that builds it and say the later tests reuse
@@ -281,7 +295,8 @@ loop": such a reply never ends and gives no edit. Copies with other text between
 a draft and its final version, are no loop.
 With a `*reasoner*` alias the runner sends Qwen's thinking sampling (temperature 0.6, top_p
 0.95, top_k 20, min_p 0); aider alone sends temperature 0, and a greedy thinking run looped
-until the window was full. Everything the runner finds goes under "Findings" in `report.md`, and
+until the window was full. The `-nothink` alias stays greedy (temperature 0): every measured
+test run used it with no loop, and the loop guard covers it. Everything the runner finds goes under "Findings" in `report.md`, and
 expected facts (a `--write` file dirty before the run, one not named like a test file, a SEARCH
 block fixed on aider's retry) under "Notes", which `review_stats.py` does not count; it exits 0;
 it exits 2 only when no run can start (bad arguments, the model not in Ollama or not served by
