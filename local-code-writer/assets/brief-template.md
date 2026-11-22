@@ -49,6 +49,8 @@ How to fill this (delete this comment):
   signature the file exports or changes, every error or log message, and the order of the
   calls inside each function. The measured runs reached green tests with no logic fix only
   when the plan gave this. A new file: "`<path>`: a new file, write it whole", then the same.
+  A check added or moved (a guard, a refusal, an early return): name the check right before it
+  and the one right after it; the model writes the order given here, a wrong one too.
 - {{FACTS}}: only what the plan, the tests and the --read files do not say, as short bullets:
   a helper's name and signature not in a --read file, a name that reads two ways, a value the
   plan leaves open. Write "none" when there are none. Every line here is output Claude pays

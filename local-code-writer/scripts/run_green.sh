@@ -16,6 +16,9 @@
 # answer, start it from that ds4 checkout with scripts/ds4_server.sh, with --ctx equal to
 # --num-ctx, and stop it when the run ends (--keep-server keeps it). A server already answering
 # is used and left running.
+# Before the model loads, the run waits for its turn on the GPU (scripts/gpu_turn.sh): behind
+# the other runs of both skills, then until no other program holds the GPU. It starts by itself
+# when the GPU is free; the stage says what it waits for.
 # PATHs are relative to the repo root (./ and an absolute path inside the repo are accepted and
 # made relative; a path outside the repo stops the run, exit 2). A --write PATH named like a test
 # file, or a test helper, mock, fixture or test config (testnames.py kind says which), stops the
@@ -231,8 +234,10 @@ on_exit() {
   esac
   printf "%s\tend\t%s\texit %s\t\t%s\n" "$(date "+%F %T")" $$ "$ec" "$OUT" >> "$STATE/runs.tsv"
   if [ "$SERVER_STARTED" = yes ] && [ "$KEEP_SERVER" = no ]; then
-    LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2
+    LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2 || true
   fi
+  # The GPU goes to the next run in the queue only now, with the server stopped.
+  bash "$SCRIPT_DIR/gpu_turn.sh" release --pid $$
 }
 trap 'on_exit $? "$BASH_COMMAND"' EXIT
 FOLLOW=$(command -v lmw-log || echo "bash $SCRIPT_DIR/follow_run.sh   (short name: bash $SCRIPT_DIR/install_lmw_log.sh)")
@@ -254,12 +259,38 @@ if [ "$TEST_LANG" != none ]; then
   fi
 fi
 
+# --test-cmd and --fix-cmd run in --test-dir: their first word must resolve there (a path from
+# that folder, or a command on PATH), or the run would end with exit 127 after the model.
+RUN_DIR=${TEST_DIR:-.}
+[ -d "$RUN_DIR" ] || { echo "--test-dir $TEST_DIR: no such folder under the repo root" >&2; exit 2; }
+for c in "$TEST_CMD" "$FIX_CMD"; do
+  [ -n "$c" ] || continue
+  read -r first _ <<< "$c"
+  case $first in
+    *=*) continue ;;  # VAR=value cmd: not checked
+    /*) [ -x "$first" ] || { echo "'$first' is not an executable" >&2; exit 2; } ;;
+    */*) if [ ! -x "$RUN_DIR/$first" ]; then
+           echo "'$first' is not an executable under --test-dir ${TEST_DIR:-(repo root)}: --test-dir is where the command runs (its cwd), not the tests' folder" >&2
+           exit 2
+         fi ;;
+    *) command -v "$first" > /dev/null || { echo "'$first' (first word of a command) is not on PATH" >&2; exit 2; } ;;
+  esac
+done
+
+# The GPU: queue behind the other runs of both skills and wait until it is free, then go on with
+# no one to ask (scripts/gpu_turn.sh; the EXIT trap above releases the turn). A server on another
+# machine uses its own GPU: gpu_turn.sh takes no turn for it. The checks above need no GPU, so a
+# wrong argument stops the run before the wait.
+ds4_port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "${OPENAI_API_BASE:-}")
+ds4_port=${ds4_port:-8000}
+stage 'waiting for the GPU'
+bash "$SCRIPT_DIR/gpu_turn.sh" take --for ds4 --api-base "${OPENAI_API_BASE:-}" --pid $$ --stage "$OUT/stage" >&2 ||
+  { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
 # --ds4-dir: start the server when it does not answer (it is stopped by the EXIT trap above).
 if [ -n "$DS4_DIR" ] && ! curl -sf -m 5 "$OPENAI_API_BASE/models" > /dev/null; then
   stage 'starting ds4'
-  port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "$OPENAI_API_BASE")
   SERVER_STARTED=yes
-  DS4_PORT=${port:-8000} DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
+  DS4_PORT=$ds4_port DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
     bash "$SCRIPT_DIR/ds4_server.sh" up --dir "$DS4_DIR" >&2 || { echo "ds4 did not start (see above)" >&2; exit 2; }
 fi
 
@@ -280,23 +311,6 @@ fi
 # The live server's log (its speed lines), whichever skill started the server.
 [ -n "$DS4_DIR" ] || pgrep -x ds4-server > /dev/null && echo "ds4 log: $(bash "$SCRIPT_DIR/ds4_server.sh" log)" >&2
 
-# --test-cmd and --fix-cmd run in --test-dir: their first word must resolve there (a path from
-# that folder, or a command on PATH), or the run would end with exit 127 after the model.
-RUN_DIR=${TEST_DIR:-.}
-[ -d "$RUN_DIR" ] || { echo "--test-dir $TEST_DIR: no such folder under the repo root" >&2; exit 2; }
-for c in "$TEST_CMD" "$FIX_CMD"; do
-  [ -n "$c" ] || continue
-  read -r first _ <<< "$c"
-  case $first in
-    *=*) continue ;;  # VAR=value cmd: not checked
-    /*) [ -x "$first" ] || { echo "'$first' is not an executable" >&2; exit 2; } ;;
-    */*) if [ ! -x "$RUN_DIR/$first" ]; then
-           echo "'$first' is not an executable under --test-dir ${TEST_DIR:-(repo root)}: --test-dir is where the command runs (its cwd), not the tests' folder" >&2
-           exit 2
-         fi ;;
-    *) command -v "$first" > /dev/null || { echo "'$first' (first word of a command) is not on PATH" >&2; exit 2; } ;;
-  esac
-done
 
 # snap DIR: a copy of each --write file under OUT/DIR.
 snap() { local f; for f in "${WRITE[@]}"; do

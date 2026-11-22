@@ -154,3 +154,34 @@ What the review checks first (the forms of "failure swallowed" seen):
    sent n times: record the arguments (`willReturnCallback`) and assert the list.
 7. The project's spacing (`( $x )`, `[ 'k' ]`) dropped in places, even with a style file:
    small fixes, gone with a formatter in `--fix-cmd`.
+
+## Python (pytest)
+
+Measured: the runs of 2026-11-22 in `findings.local.md` (pytest, new and existing test files, on
+ds4). Runner profile: `scripts/lang/py.sh`, picked for `.py`: added tests counted by
+`review_stats.py`'s splitter (functions and methods named `test*`; a method in a class is
+`Class::name`, pytest's own id), `ast.parse` on each test file (no `.pyc` written), placeholders
+`pytest.skip(`, the `skip`, `skipif` and `xfail` marks, `unittest.skip`, `skipTest(` and
+`assert True`.
+
+Commands:
+- fix: the project's formatter and linter, through its runner (`uv run ruff format <test files>
+  && uv run ruff check --fix --output-format concise <test files>`); the profile reads ruff's
+  concise lines (`path:line:col: CODE message`) as the errors left;
+- test: `uv run pytest -q <test files>` (or the project's runner);
+- why each test fails (Step 5): no stub step. A test file that imports a name the code does not
+  have yet fails whole at collection (one `ImportError` for every test in it): import the module
+  and use `module.name` in the tests when each test must fail on its own `AttributeError`. A
+  collection `ImportError` is expected in RED; only a `SyntaxError` is a parse error.
+
+Brief rules:
+1. Every fact line as an exact assertion, as code, with each expected string as a Python
+   literal: the model copied them exactly and the review changed nothing.
+2. Make mechanical changes to existing tests (a renamed helper, a shared constant) by hand
+   before the run; the brief then says "Existing tests that change: none".
+3. A parametrized test: give the decorator with its cases as code; the splitter keeps the
+   decorator with its test, so a new case shows as a change to that test.
+
+What the review checks first:
+4. A test that passes today: an assertion that a warning or a line is absent holds before the
+   change too. Keep it only when the plan asks for it, and say so in the brief.

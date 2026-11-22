@@ -27,6 +27,9 @@
 # when the server does not answer, start it from that ds4 checkout with scripts/ds4_server.sh,
 # with --ctx equal to --num-ctx, and stop it when the run ends (--keep-server keeps it). A
 # server already answering is used and left running.
+# Before the model loads, the run waits for its turn on the GPU (scripts/gpu_turn.sh): behind
+# the other runs of both skills, then until no other program holds the GPU. It starts by itself
+# when the GPU is free; the stage says what it waits for.
 # --test-dir is the folder --test-cmd and --fix-cmd run in (their cwd, relative to the repo
 # root; default the root), not the folder of the tests: with --test-cmd 'vendor/bin/phpunit
 # ...' it is the folder that holds vendor/. A command whose first word does not resolve there
@@ -247,8 +250,10 @@ on_exit() {
   esac
   printf "%s\tend\t%s\texit %s\t\t%s\n" "$(date "+%F %T")" $$ "$ec" "$OUT" >> "$STATE/runs.tsv"
   if [ "$SERVER_STARTED" = yes ] && [ "$KEEP_SERVER" = no ]; then
-    LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2
+    LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2 || true
   fi
+  # The GPU goes to the next run in the queue only now, with the server stopped.
+  bash "$SCRIPT_DIR/gpu_turn.sh" release --pid $$
 }
 trap 'on_exit $? "$BASH_COMMAND"' EXIT
 FOLLOW=$(command -v lmw-log || echo "bash $SCRIPT_DIR/follow_run.sh   (short name: bash $SCRIPT_DIR/install_lmw_log.sh)")
@@ -279,15 +284,6 @@ if [ "$TEST_LANG" != none ]; then
   fi
 fi
 
-# --ds4-dir: start the server when it does not answer (it is stopped by the EXIT trap above).
-if [ -n "$DS4_DIR" ] && ! curl -sf -m 5 "$OPENAI_API_BASE/models" > /dev/null; then
-  stage 'starting ds4'
-  port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "$OPENAI_API_BASE")
-  SERVER_STARTED=yes
-  DS4_PORT=${port:-8000} DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
-    bash "$SCRIPT_DIR/ds4_server.sh" up --dir "$DS4_DIR" >&2 || { echo "ds4 did not start (see above)" >&2; exit 2; }
-fi
-
 if [ "$BACKEND" = ollama ]; then
   ollama show "$MODEL" > /dev/null || { echo "model $MODEL not in ollama list" >&2; exit 2; }
   # pi talks to Ollama's OpenAI endpoint, which cannot set num_ctx per request: the model's own
@@ -301,24 +297,6 @@ if [ "$BACKEND" = ollama ]; then
       exit 2
     fi
   fi
-else
-  # The server lists its models; an alias is a listed id with a suffix (-nothink) or an org
-  # prefix (org/id).
-  # Each line: the id, then the window the server reports for it (ds4 does; empty otherwise).
-  ids=$(curl -sf "$OPENAI_API_BASE/models" | python3 -c 'import json,sys; [print("%s\t%s" % (m["id"], m.get("context_length", ""))) for m in json.load(sys.stdin).get("data", [])]') ||
-    { echo "no answer from $OPENAI_API_BASE/models: is the server running?" >&2; exit 2; }
-  known='' server_ctx=''
-  while IFS=$'\t' read -r id ctx; do
-    [ -z "$id" ] && continue
-    case $MODEL in "$id" | "$id"-* | */"$id" | */"$id"-*) known=yes; server_ctx=$ctx ;; esac
-  done <<< "$ids"
-  [ -n "$known" ] || { echo "model $MODEL not served at $OPENAI_API_BASE (it lists: $(cut -f1 <<< "$ids" | tr '\n' ' '))" >&2; exit 2; }
-  if [ -n "$server_ctx" ] && [ "$server_ctx" != "$NUM_CTX" ]; then
-    echo "--num-ctx $NUM_CTX, but the server's window is $server_ctx: pass --num-ctx $server_ctx" >&2
-    exit 2
-  fi
-  # The live server's log (its speed lines), whichever skill started the server.
-  [ -n "$DS4_DIR" ] || pgrep -x ds4-server > /dev/null && echo "ds4 log: $(bash "$SCRIPT_DIR/ds4_server.sh" log)" >&2
 fi
 
 # --test-cmd and --fix-cmd run in --test-dir: their first word must resolve there (a path from
@@ -338,6 +316,46 @@ for c in "$TEST_CMD" "$FIX_CMD"; do
     *) command -v "$first" > /dev/null || { echo "'$first' (first word of a command) is not on PATH" >&2; exit 2; } ;;
   esac
 done
+
+# The GPU: queue behind the other runs of both skills and wait until it is free, then go on with
+# no one to ask (scripts/gpu_turn.sh; the EXIT trap above releases the turn). A server on another
+# machine uses its own GPU: gpu_turn.sh takes no turn for it. The checks above need no GPU, so a
+# wrong argument stops the run before the wait.
+ds4_port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "${OPENAI_API_BASE:-}")
+ds4_port=${ds4_port:-8000}
+gpu=(--for ds4 --api-base "${OPENAI_API_BASE:-}")
+[ "$BACKEND" = ollama ] && gpu=(--for ollama)
+stage 'waiting for the GPU'
+DS4_PORT=$ds4_port bash "$SCRIPT_DIR/gpu_turn.sh" take "${gpu[@]}" --pid $$ --stage "$OUT/stage" >&2 ||
+  { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
+# --ds4-dir: start the server when it does not answer (it is stopped by the EXIT trap above).
+if [ -n "$DS4_DIR" ] && ! curl -sf -m 5 "$OPENAI_API_BASE/models" > /dev/null; then
+  stage 'starting ds4'
+  SERVER_STARTED=yes
+  DS4_PORT=$ds4_port DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
+    bash "$SCRIPT_DIR/ds4_server.sh" up --dir "$DS4_DIR" >&2 || { echo "ds4 did not start (see above)" >&2; exit 2; }
+fi
+
+if [ "$BACKEND" = openai ]; then
+  # The server lists its models; an alias is a listed id with a suffix (-nothink) or an org
+  # prefix (org/id).
+  # Each line: the id, then the window the server reports for it (ds4 does; empty otherwise).
+  ids=$(curl -sf "$OPENAI_API_BASE/models" | python3 -c 'import json,sys; [print("%s\t%s" % (m["id"], m.get("context_length", ""))) for m in json.load(sys.stdin).get("data", [])]') ||
+    { echo "no answer from $OPENAI_API_BASE/models: is the server running?" >&2; exit 2; }
+  known='' server_ctx=''
+  while IFS=$'\t' read -r id ctx; do
+    [ -z "$id" ] && continue
+    case $MODEL in "$id" | "$id"-* | */"$id" | */"$id"-*) known=yes; server_ctx=$ctx ;; esac
+  done <<< "$ids"
+  [ -n "$known" ] || { echo "model $MODEL not served at $OPENAI_API_BASE (it lists: $(cut -f1 <<< "$ids" | tr '\n' ' '))" >&2; exit 2; }
+  if [ -n "$server_ctx" ] && [ "$server_ctx" != "$NUM_CTX" ]; then
+    echo "--num-ctx $NUM_CTX, but the server's window is $server_ctx: pass --num-ctx $server_ctx" >&2
+    exit 2
+  fi
+  # The live server's log (its speed lines), whichever skill started the server.
+  [ -n "$DS4_DIR" ] || pgrep -x ds4-server > /dev/null && echo "ds4 log: $(bash "$SCRIPT_DIR/ds4_server.sh" log)" >&2
+fi
+
 
 # Each --write file as it was before the run: tests.diff is measured from it, so a file with
 # uncommitted changes still gives only the model's lines.
@@ -762,12 +780,14 @@ fi
 # An existing test the model changed or removed: a finding, unless the brief's "Existing tests
 # that change" section names it (then it is listed in the report as briefed).
 BRIEFED=()
+NOSPLIT=''  # review_stats.py has no test splitter for this language: no change matches the brief
 for f in "${WRITE[@]}"; do
   [ -f "$OUT/before/$f" ] || continue
   while IFS= read -r line; do
     case "$line" in
       '') ;;
       'as briefed: '*) BRIEFED+=("$f: ${line#as briefed: }") ;;
+      'no test splitter: '*) NOSPLIT=yes ;;
       *) FINDINGS+=("$f: $line") ;;
     esac
   done < <(python3 "$SCRIPT_DIR/review_stats.py" --lang "$TEST_LANG" --existing "$OUT/before/$f" "$OUT/model/$f" "$BRIEF" 2>/dev/null)
@@ -796,8 +816,12 @@ fi
   [ -n "$fix_rc" ] && echo "- fix command exit: $fix_rc (output in fix-output.txt)"
   echo "- language: $LANG_LABEL"
   echo "- tests added: $added_tests"
-  echo "- existing tests changed as the brief asked: ${#BRIEFED[@]}"
-  [ ${#BRIEFED[@]} -gt 0 ] && printf '  - %s\n' "${BRIEFED[@]}"
+  if [ -n "$NOSPLIT" ]; then
+    echo "- existing tests changed as the brief asked: n/a (no test splitter for this language: changed lines are counted per file, in Findings)"
+  else
+    echo "- existing tests changed as the brief asked: ${#BRIEFED[@]}"
+    [ ${#BRIEFED[@]} -gt 0 ] && printf '  - %s\n' "${BRIEFED[@]}"
+  fi
   echo "- guard: $( [ -s "$OUT/guard.txt" ] && cat "$OUT/guard.txt" | tr '\n' ';' || echo 'no edits outside --write')"
   echo "- suspected placeholders: $(wc -l < "$OUT/placeholders.txt" | tr -d ' ')"
   echo "- reasoning left in comments: $(wc -l < "$OUT/thinking-comments.txt" | tr -d ' ') (thinking-comments.txt)"

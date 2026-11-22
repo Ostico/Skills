@@ -14,8 +14,8 @@
 # The runners (run_aider_tests.sh, run_green.sh) differ by design: their diff is printed
 # under its own heading and never changes the exit code.
 
-SHARED="apply_blocks.py aider_entry.py ds4_server.sh follow_run.sh install_lmw_log.sh testnames.py lang/js.sh
-  lang/php.sh sync_shared.sh"
+SHARED="apply_blocks.py aider_entry.py ds4_server.sh follow_run.sh gpu_turn.sh install_lmw_log.sh testnames.py lang/js.sh
+  lang/php.sh lang/py.sh sync_shared.sh"
 RUNNERS="run_aider_tests.sh run_green.sh"
 
 # The whole body is one { ...; } group: bash reads it before running any of it, so --take of
