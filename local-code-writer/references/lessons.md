@@ -47,9 +47,14 @@ sampling on.
 
 ## The per-file plan
 
-The reasoner writes correct code when the brief gives, for each source file, the signatures,
-the messages and the order of the calls, as code. With a loose plan it reaches green tests with
-code that Claude rewrites. Run order matters: each run reads the files earlier runs wrote.
+The reasoner writes correct code when the brief gives, for each source file, the signatures and
+the messages as code and the steps of each function in words. With a loose plan it reaches
+green tests with code that Claude rewrites. With the function bodies in the brief, the run
+copies them: writing that brief cost Claude about as many tokens as the code, and the result
+says nothing about the model. In two runs of one task (findings 2026-11-28), a brief of 292
+code lines gave a copy; a brief of signatures and numbered steps, about a quarter of the
+tokens, gave correct code with no logic fix. That second file was smaller, so "steps are
+enough" rests on one run. Run order matters: each run reads the files earlier runs wrote.
 
 ## Time
 
@@ -76,3 +81,4 @@ are about 10 times the tokens of the code: most of them are thinking.
   answer: the thinking drafted the code, reviewed it, drafted it again, and the answer wrote it
   a third time. Copies far apart are a thinking reply's normal shape; a greedy loop puts each
   copy right after the one before (34 times on 2026-11-16).
+- "Per file" means signatures, exact messages and the call order as numbered steps, never the function bodies: a brief whose code blocks read like the finished functions (292 code lines for a ~250-line change) costs Claude the tokens the run should save, and the run then measures transcription, not the model. Check the brief's code blocks before the run. (findings 2026-11-28)

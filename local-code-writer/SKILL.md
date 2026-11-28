@@ -211,9 +211,13 @@ the comment goes before the run:
   when this line differs from `--write`;
 - `{{PLAN_FILE}}`, `{{PLAN_SECTION}}`: the plan and the task's section;
 - `{{TEST_FILES}}`: the RED test files this group turns green;
-- `{{PER_FILE}}`: for each source file, as code, the signatures, the messages and the order of
-  the calls. This is the condition for success: with it the reasoner wrote correct code; with a
-  loose plan it reached green tests with code Claude then rewrote;
+- `{{PER_FILE}}`: for each source file, the signatures, the exact messages, and the steps of
+  each function as a numbered list in words: which call, in which order, which refusal on which
+  condition. Code blocks hold only signatures, types and message strings, never a function
+  body. With signatures, messages and steps the reasoner wrote correct code; with a loose plan
+  it reached green tests with code Claude then rewrote; with the bodies the run copied them, so
+  Claude paid for the code twice and the run measured nothing. Before the run, cut any code
+  block that reads like the finished function down to its steps;
 - `{{FACTS}}`: only what the plan, the tests and the `--read` files do not say;
 - `{{LANGUAGE_RULES}}`: the project's style or language rules for this code, or nothing;
 - `{{STYLE_FILE}}`: one source file in the house style.

@@ -45,10 +45,13 @@ How to fill this (delete this comment):
   the run when it differs from the run's --write files (a brief written for another run).
 - {{PLAN_FILE}} and {{PLAN_SECTION}}: the plan file's path and the section of this task.
 - {{TEST_FILES}}: each test file this group must turn green, in backticks.
-- {{PER_FILE}}: for each --write file, its path as a heading line, then as code: every
-  signature the file exports or changes, every error or log message, and the order of the
-  calls inside each function. The measured runs reached green tests with no logic fix only
-  when the plan gave this. A new file: "`<path>`: a new file, write it whole", then the same.
+- {{PER_FILE}}: for each --write file, its path as a heading line, then: every signature the
+  file exports or changes and every error or log message, as code; the steps of each function
+  as a numbered list in words (which call, in which order, which refusal on which condition).
+  Never a function body: a brief with the bodies makes the run a copy, and Claude pays for the
+  code twice. Cut a code block that reads like the finished function down to its steps. The
+  measured runs reached green tests with no logic fix when the brief gave signatures, messages
+  and steps. A new file: "`<path>`: a new file, write it whole", then the same.
   A check added or moved (a guard, a refusal, an early return): name the check right before it
   and the one right after it; the model writes the order given here, a wrong one too.
 - {{FACTS}}: only what the plan, the tests and the --read files do not say, as short bullets:
