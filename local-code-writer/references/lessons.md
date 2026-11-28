@@ -3,6 +3,22 @@
 The measured lessons, short. `findings.local.md` (local, not in git) holds the runs behind
 them; grep it by date.
 
+## Reasoners on three benchmark GREEN tasks (findings 2026-11-28)
+
+One run each; tests green of the visible ones, then of the tests hidden from the brief. Full
+brief: Claude's brief and plan. Vague brief: the same plan with a short, hasty human request.
+
+| Model | Brief | Small (7 + 3) | Medium (18 + 8) | Large, 350 lines (27 + 12) |
+|---|---|---|---|---|
+| inkling-2-mini, Ollama, temp 1 | full | 7, 3 (671 s) | 18, 8 (1292 s) | 10, 6 (2513 s) |
+| inkling-2-mini, Ollama, temp 1 | vague | 6, 3 (721 s) | 18, 8 (1208 s) | 0: announced the work, no edit |
+| Flash-Next `-reasoner`, ds4 | full | 0: thinking loop | 1, 0: thinking loop | 0: thinking loop |
+| Flash-Next `-reasoner`, ds4 | vague | 1, 1 (612 s) | 18, 7 (990 s) | 0: no edit |
+
+inkling has been the default reasoner since these runs. Without "answer now, in this one reply", a vague brief
+can get only an announcement of the work. Greedy decoding (aider's temperature 0) made inkling
+loop on all three tasks: `--sampling` is required.
+
 ## Code runs of the reasoner (ds4 `qwen3.8-flash-next-reasoner`, window 131072, aider)
 
 | Plan given to the model | Files | Time | Received | Result |

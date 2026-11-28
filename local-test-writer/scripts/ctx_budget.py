@@ -67,7 +67,14 @@ def main() -> int:
     info = api("/api/show", {"model": name})["model_info"]
     arch = info["general.architecture"]
     layers = info[f"{arch}.block_count"]
-    kv_heads = info[f"{arch}.attention.head_count_kv"]
+    kv_heads = info.get(f"{arch}.attention.head_count_kv")
+    if kv_heads is None:
+        # Some models (MLX ones, e.g. safetensors served by Ollama's MLX runner) do not list their
+        # attention layout: the KV size per token cannot be computed from model_info.
+        print(f"model {name} ({arch}): model_info lists no KV heads, so the KV cache size is "
+              f"unknown; trained context {info.get(f'{arch}.context_length', 0)}. Pick a window "
+              "from the card and watch the memory (ollama ps) on the first run.")
+        return 1
     # Hybrid models (linear-attention or SSM layers) list KV heads per layer, 0 where a layer
     # keeps no KV cache; the per-token cost is then the sum over layers.
     kv_layer_heads = sum(kv_heads) if isinstance(kv_heads, list) else layers * kv_heads
