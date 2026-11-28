@@ -24,12 +24,20 @@ Review change, aider vs pi: PHP 0% vs 0% (once 0% vs 20%, style); TypeScript 2% 
 
 ## Lessons not yet rules
 
-None now: the earlier ones are rules in SKILL.md, the brief template and languages.md
-(2026-11-13). Step 6 adds a line here for each new one, with its findings date.
+The earlier ones are rules in SKILL.md, the brief template and languages.md (2026-11-13).
+Step 6 adds a line here for each new one, with its findings date.
+
+- A brief that gives nearly every assertion as code makes the run close to a copy of Claude's
+  tests: Claude pays for the tests twice and the run says little about the model. Values, names
+  and the one input that changes are facts the model cannot guess; whole assertion lines are
+  not. Candidate rule: write an assertion as code only when its shape is the point (a wait, an
+  order, an import). One run so far, no measured failure from fewer assertions as code; keep
+  the rules on accepted cases as code and expected values as numbers (findings 2026-11-28).
 
 ## Open problems
 
 - A reply with no edits: prose ending "Let me craft the edits", or "add these files to the chat". Seen with 56k-68k token prompts, 4 `--write` files, sources the plan says to change in `--read`. Try fewer files. (findings 2026-11-11, 2026-11-12)
+- inkling with a full brief: the thinking drafted every test and its SEARCH blocks, then the answer announced the edits with no block (0 tests). The runner reports "no test added"; the draft in `run.log` is usable by hand. (findings 2026-11-28)
 - A brief's `\uXXXX` comes back as the raw character; typographic quotes get normalised. The runner flags invisible characters only. (findings 2026-11-12)
 - No stub run when the helpers import the new module. (findings 2026-11-10)
 - Jest: a RED rejection with no `catch` crashes the worker; run the others with `-t`. (findings 2026-11-12)
