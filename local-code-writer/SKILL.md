@@ -1,6 +1,6 @@
 ---
 name: local-code-writer
-description: Hand the GREEN step of a planned task to a local reasoning model (ds4 driven by aider): the model writes the production code that turns the task's failing tests green, one small group of source files per run, inside a guard that keeps the tests read-only and undoes any edit outside the given files; Claude checks the plan's test coverage before and reviews each run after. Use when the RED tests of a planned task exist and the code is still to write, when asked to let a local or free model write production code, or to offload coding from Claude to ds4. Not for writing tests, not for planning a task, and not for running the project's existing suite.
+description: Hand the GREEN step of a planned task to a local reasoning model (inkling-2-mini on Ollama, or ds4, driven by aider): the model writes the production code that turns the task's failing tests green, one small group of source files per run, inside a guard that keeps the tests read-only and undoes any edit outside the given files; Claude checks the plan's test coverage before and reviews each run after. Use when the RED tests of a planned task exist and the code is still to write, when asked to let a local or free model write production code, or to offload coding from Claude to Ollama or ds4. Not for writing tests, not for planning a task, and not for running the project's existing suite.
 ---
 
 # Local code writer
@@ -13,8 +13,9 @@ they cost GPU time only.
 
 Terms:
 - RED tests: the failing tests of a task, written before the code exists.
-- reasoner: the local model with thinking on, `qwen3.8-flash-next-reasoner` on the ds4 server
-  (a local OpenAI-compatible server).
+- reasoner: the local model with thinking on. The default is `inkling-2-mini` on Ollama; the
+  alternative is `qwen3.8-flash-next-reasoner` on the ds4 server (a local OpenAI-compatible
+  server).
 - runner: `scripts/run_green.sh`. It runs aider (a coding agent) once, inside a guard. The
   guard undoes every edit outside the `--write` files and fails the run (exit 3) when the model
   edits any other file, a test file included.
@@ -38,27 +39,59 @@ Follow the local model while it runs:
   tail -f ~/.local/state/local-code-writer/current/run.log
 ```
 
-When `command -v lmw-log` finds nothing, add the line that installs it (Step 1). Add the
-server's log too: the runner prints its path on the `ds4 log:` line, or
+When `command -v lmw-log` finds nothing, add the line that installs it (Step 1). With ds4, add
+the server's log too: the runner prints its path on the `ds4 log:` line, or
 `bash ~/.claude/skills/local-code-writer/scripts/ds4_server.sh log` finds it, whichever skill started the
 server. Its speed lines are only there.
 
 ## Step 1: Prerequisites (once per machine)
 
-- ds4 (github.com/antirez/ds4) serving `Qwen3.8-Flash-Next-Q2.gguf`. It needs 64 GB of RAM and
-  about 140 GB on a local SSD: the weights are larger than RAM and stream from the disk. In its
-  checkout:
+Two backends; say which one a run uses:
+- **Ollama with `inkling-2-mini`** (the default): MLX, 20 GB, a mixture-of-experts model that
+  reasons inside its own layers, so its thinking cannot be turned off. On three benchmark GREEN
+  tasks it turned 7 of 7 and 18 of 18 tests green on the small and the medium one with
+  Claude's brief, and 6 of 7 and 18 of 18 with a vague human one; on a 350-line task it
+  reached 10 of 27.
+- **ds4 with `qwen3.8-flash-next-reasoner`** (the alternative): the earlier code runs of this
+  skill used it, but on the same three benchmark tasks with a full brief it looped on all
+  three, even with Qwen's thinking sampling. Use it when Ollama cannot run inkling.
 
-  ```bash
-  make                                   # build
-  ./download_model.sh qwen38-q2          # 137 GiB, once; rerun to resume
-  ```
-
+For both:
 - aider on Python 3.12 (3.13 crashes on `audioop`):
   `uv tool install --force --python 3.12 aider-chat`.
 - The `lmw-log` command, to follow a run (one command for this skill and its test-writing
   twin): `bash ~/.claude/skills/local-code-writer/scripts/install_lmw_log.sh` (it links
   `~/.local/bin/lmw-log` to this skill's `scripts/follow_run.sh`).
+
+Ollama (the default):
+- `OLLAMA_NUM_PARALLEL=1` in Ollama's server environment (the KV cache multiplies by it);
+  Ollama.app reads it only at start.
+- A variant that pins the window, sharing the base weights:
+
+  ```bash
+  bash ~/.claude/skills/local-code-writer/scripts/make_ctx_variant.sh inkling-2-mini 262144 \
+    inkling-2-mini-256k
+  ```
+
+  The runner's `--num-ctx` is the variant's window (262144). The script fails when the chat
+  format (`RENDERER`, `PARSER`, `TEMPLATE`) changed. A window that changes between requests
+  makes Ollama reload the model, and Ollama cuts the start of an over-long prompt without an
+  error.
+- The sampling goes through the runner: `--sampling "temperature=1 top_p=1 top_k=0 min_p=0
+  repeat_penalty=1"` (the model card's values). A Modelfile temperature never applies: aider
+  sends temperature 0 with every request, and the request wins. Greedy, inkling looped on 3
+  tasks out of 3.
+- The runner checks the variant with `ollama show` before it waits for the GPU: a missing one
+  stops the run at once (exit 2).
+
+ds4 (the alternative), github.com/antirez/ds4 serving `Qwen3.8-Flash-Next-Q2.gguf`. It needs
+64 GB of RAM and about 140 GB on a local SSD: the weights are larger than RAM and stream from
+the disk. In its checkout:
+
+```bash
+make                                   # build
+./download_model.sh qwen38-q2          # 137 GiB, once; rerun to resume
+```
 
 The runner starts and stops the server itself (`--ds4-dir`, Step 5). By hand, from anywhere:
 
@@ -76,21 +109,24 @@ The runner never meets that refusal in normal use: it waits for such a model to 
 
 - The window is the server's `--ctx`, fixed when it starts. The runner's `--num-ctx` must be
   the same number; the runner checks it against the `context_length` the server reports.
-- Thinking is chosen by the model alias: `qwen3.8-flash-next-reasoner` has it on. Use that
-  alias: the measured code runs all used it.
-- The runner sends Qwen's sampling for thinking mode: temperature 0.6, top_p 0.95, top_k 20,
-  min_p 0. aider alone sends temperature 0, and greedy thinking looped: one 224-line block 34
-  times in 68 minutes, no edit.
-- A prompt longer than the window is refused before any work, and aider still exits 0; a reply
-  that runs out of room stops with no error, and aider applies none of its edits. The runner
-  reports both as findings. Keep the brief and the `--read` files well under the window: the
-  reasoner's thinking needs room.
+- Thinking is chosen by the model alias: `qwen3.8-flash-next-reasoner` has it on. The runner
+  refuses `--think` with this backend (`--backend openai`).
+- Without `--sampling`, the runner sends Qwen's sampling for thinking mode: temperature 0.6,
+  top_p 0.95, top_k 20, min_p 0. aider alone sends temperature 0, and greedy thinking looped:
+  one 224-line block 34 times in 68 minutes, no edit.
 
-A run takes the GPU and about 48 GB, often for 5 to 40 minutes. The runner takes its turn on
-the GPU by itself (`scripts/gpu_turn.sh`), with no one to ask. It queues behind the other runs
-of both skills, then waits while a ds4 server starts or answers another client, and while
-Ollama holds a model of 2 GB or more. Ollama unloads such a model after its keep-alive (5
-minutes by default). The run starts the moment the GPU is free. While it waits, its stage reads
+A prompt longer than the window: ds4 refuses it before any work, Ollama cuts its start with no
+error, and aider exits 0 either way. A reply that runs out of room stops with no error, and
+aider applies none of its edits. The runner reports both as findings. Keep the brief and the `--read` files well under
+the window: the reasoner's thinking needs room.
+
+A run takes the GPU (about 20 GB with inkling, 48 GB with ds4), often for 10 to 45 minutes. A
+ds4 server and a loaded Ollama model do not fit together. The runner takes its turn on the GPU
+by itself (`scripts/gpu_turn.sh`), with no one to ask. It queues behind the other runs of both
+skills, then waits while a ds4 server starts or answers another client. A ds4 run also waits
+while Ollama holds a model of 2 GB or more; Ollama unloads such a model after its keep-alive (5
+minutes by default). An Ollama run stops an idle ds4 server, which never unloads by itself. The
+run starts the moment the GPU is free. While it waits, its stage reads
 `waiting for the GPU: <reason>`; `bash scripts/gpu_turn.sh status` shows the queue and what
 holds the GPU. A model Ollama keeps with no expiry (`ollama ps` says `Forever`) keeps the run
 waiting: tell the user. The checks that need no GPU (arguments, `--test-dir`, the commands) run
@@ -200,18 +236,21 @@ run, or the group's tests fail on the fake.
 ### 5.2 Wait for the GPU
 
 No go to ask: start the run of 5.3 as soon as the brief is ready. The runner waits for its turn
-on the GPU and starts the model by itself (Step 1). Tell the user the backend (ds4), the model
-alias, the window and the group. A run that waits shows the reason in its stage; it is no
+on the GPU and starts the model by itself (Step 1). Tell the user the backend (Ollama or ds4),
+the model, the window and the group. A run that waits shows the reason in its stage; it is no
 failure, so leave it waiting.
 
 ### 5.3 Run the reasoner once
 
 ```bash
 bash ~/.claude/skills/local-code-writer/scripts/run_green.sh \
-  --ds4-dir <ds4 checkout> --model qwen3.8-flash-next-reasoner --num-ctx 131072 \
+  --backend ollama --model inkling-2-mini-256k --num-ctx 262144 \
+  --sampling 'temperature=1 top_p=1 top_k=0 min_p=0 repeat_penalty=1' \
   --brief <brief.md> --write <source file> [--write ...] --read <path> [--read ...] \
   --fix-cmd '<formatter and lint --fix on the source files>' \
   --test-cmd '<command that runs this group's tests>' --test-dir <dir>
+# ds4: --backend openai --ds4-dir <ds4 checkout> --model qwen3.8-flash-next-reasoner
+#      --num-ctx 131072, with no --sampling
 ```
 
 - `--test-cmd` is required: it runs after the model, and while it fails the report says
@@ -268,9 +307,11 @@ options: a fixed brief may well give a good local run.
 Then only the size of the fix decides. Estimate:
 - the fix: the failing tests and their cause, the files and the lines to change;
 - the local retry: a narrow brief (only the failing tests and the files to change) and its run
-  time. Time = expected received tokens / 18 per second. Received tokens are about 10 times the
-  tokens of the code, since most of them are thinking. Example: 50 lines of code are about
-  500 tokens, so about 5,000 received tokens, about 5 minutes;
+  time. Time = expected received tokens / the model's speed: about 40 per second for inkling
+  on Ollama, 18 for ds4 (a report's tokens and time give it). Received tokens are about 10
+  times the tokens of the code, since most of them are thinking. Example: 50 lines of code are
+  about 500 tokens, so about 5,000 received tokens, about 2 minutes with inkling and 5 with
+  ds4;
 - Claude's own cost to finish: the tokens to read the code, change it and run the checks.
 
 Recommend:
@@ -320,7 +361,7 @@ The run report, in this form:
 Status: <GREEN | GREEN AFTER FIXES | NOT GREEN>
 ## Local code run: <task>, group <n> of <total>
 Follow: lmw-log | log: <OUT>/run.log
-Model <alias> on ds4, <seconds> s, tokens <sent> sent / <received> received
+Model <name> on <Ollama | ds4>, <seconds> s, tokens <sent> sent / <received> received
 Files: <each --write file, with lines added and removed>
 Runner findings: <none, or each line of report.md's Findings, with how you fixed it>
 Tests: <passing>/<total> of this group; type check <ok | errors>; lint <ok | errors>

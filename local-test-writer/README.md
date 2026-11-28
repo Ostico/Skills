@@ -36,8 +36,7 @@ model's reply (`run.log`), the tests it wrote (`tests.diff`) and `report.md`.
   the report.
 - `scripts/review_stats.py`: measures how much the review changed the model's tests.
 - `scripts/pi_run.py`, `scripts/pi_guard.ts`: the pi agent's wrapper and its guard.
-- `scripts/ctx_budget.py`, `scripts/make_ctx_variant.sh`: the context window for an Ollama
-  model.
+- `scripts/ctx_budget.py`: the largest context window that fits now for an Ollama model.
 - `scripts/stub_run_vitest.sh`: runs vitest tests with missing modules stubbed, to see why each
   test fails.
 - `scripts/` (the other files): helpers shared with `local-code-writer`, below.
@@ -58,6 +57,7 @@ when the other is not installed. These files are shared, in `scripts/`:
 - `gpu_turn.sh`: queues the runs of both skills for the GPU and waits until it is free;
 - `install_lmw_log.sh`: installs `lmw-log`, a link in `~/.local/bin` to this skill's
   `follow_run.sh`;
+- `make_ctx_variant.sh`: makes an Ollama variant of a model with a fixed context window;
 - `testnames.py`: tells test files from source files by their names;
 - `lang/js.sh`, `lang/php.sh`, `lang/py.sh`: the language profiles of the runner;
 - `sync_shared.sh`: the sync script itself.

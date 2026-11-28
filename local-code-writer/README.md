@@ -4,7 +4,8 @@ A local reasoning model writes the production code of a planned task, the code t
 failing tests pass. Claude checks before the runs that the tests cover the whole plan, splits
 the task into small groups of files, and reviews each run.
 
-The model runs on ds4 (a local model server) through aider (a coding agent). A guard around
+The model runs on Ollama (inkling-2-mini, the default) or on ds4 (a local model server),
+through aider (a coding agent). A guard around
 each run keeps the tests read-only: an edit to any file outside the run's source files fails the
 run and puts the repo back as it was.
 
@@ -52,6 +53,7 @@ when the other is not installed. These files are shared, in `scripts/`:
 - `gpu_turn.sh`: queues the runs of both skills for the GPU and waits until it is free;
 - `install_lmw_log.sh`: installs `lmw-log`, a link in `~/.local/bin` to this skill's
   `follow_run.sh`;
+- `make_ctx_variant.sh`: makes an Ollama variant of a model with a fixed context window;
 - `testnames.py`: tells test files from source files by their names;
 - `lang/js.sh`, `lang/php.sh`, `lang/py.sh`: the language profiles of the runner;
 - `sync_shared.sh`: the sync script itself.

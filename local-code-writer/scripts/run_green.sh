@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run aider with a local reasoning model on an OpenAI-compatible local server (ds4) to write the
+# Run aider with a local reasoning model (Ollama, or an OpenAI-compatible local server such as ds4) to write the
 # production code that turns failing tests green, inside a guard that undoes anything it touched
 # outside the files it was given. The tests stay read-only.
 #
@@ -8,10 +8,20 @@
 #                --test-cmd CMD [--read PATH ...] [--repo DIR] [--edit-format diff|whole]
 #                [--language English] [--map-tokens 0] [--timeout 0] [--fix-cmd CMD]
 #                [--test-dir DIR] [--out DIR] [--lang js|php] [--ds4-dir DIR] [--keep-server]
+#                [--backend openai|ollama] [--think true|false|low|medium|high]
+#                [--sampling "temperature=1 top_p=1 top_k=0 min_p=0"]
 #
-# ds4 and aider only. NAME is the model id or alias the server at OPENAI_API_BASE serves (e.g. a
-# -reasoner alias on ds4), as openai/NAME; the window is the server's own (--num-ctx must equal
-# it; checked when the server reports context_length), thinking is chosen by the alias.
+# aider only. --backend openai: NAME is the model id or alias the server at
+# OPENAI_API_BASE serves (e.g. a -reasoner alias on ds4), as openai/NAME; the window is the
+# server's own (--num-ctx must equal it; checked when the server reports context_length),
+# thinking is chosen by the alias, and --think is refused. --backend ollama (the default):
+# NAME is the Ollama model, as ollama_chat/NAME with num_ctx pinned; --think goes to Ollama.
+# --sampling "temperature=T top_p=P ...": the model's own sampling, sent with every request.
+# aider alone sends temperature 0, and a thinking model decoded greedily repeats one passage of
+# its thinking until the loop check stops it; with Ollama the request wins over the Modelfile.
+# temperature goes to aider's use_temperature, every other key to the request as is. Without
+# it, --backend openai gets Qwen's thinking sampling (temperature 0.6, top_p 0.95, top_k 20,
+# min_p 0) and --backend ollama gets aider's temperature 0: pass the model card's values.
 # --ds4-dir DIR (OPENAI_API_BASE defaults to http://127.0.0.1:8000/v1): when the server does not
 # answer, start it from that ds4 checkout with scripts/ds4_server.sh, with --ctx equal to
 # --num-ctx, and stop it when the run ends (--keep-server keeps it). A server already answering
@@ -62,6 +72,7 @@ refuse() { echo "$1: not in local-code-writer ($2)" >&2; exit 2; }
 
 BRIEF='' MODEL='' NUM_CTX='' REPO='' LANGUAGE=English EDIT_FORMAT=diff MAP_TOKENS=0 TIMEOUT=0
 TEST_CMD='' TEST_DIR='' OUT='' FIX_CMD='' TEST_LANG='' DS4_DIR='' KEEP_SERVER=no SERVER_STARTED=no
+BACKEND=ollama THINK='' SAMPLING=''
 FINDINGS=()  # problems the review fixes
 NOTES=()     # expected facts of the run, reported apart: no effect on the status
 SCRIPT_DIR=$(cd "$(dirname -- "$0")" && pwd -P)
@@ -91,9 +102,10 @@ while [ $# -gt 0 ]; do
       TEST_LANG=$2; shift 2 ;;
     --ds4-dir) DS4_DIR=$2; shift 2 ;;
     --keep-server) KEEP_SERVER=yes; shift ;;
-    --backend) [ "$2" = openai ] || refuse "--backend $2" 'ds4 only, through OPENAI_API_BASE'; shift 2 ;;
+    --backend) BACKEND=$2; shift 2 ;;
+    --think) THINK=$2; shift 2 ;;
+    --sampling) SAMPLING=$2; shift 2 ;;
     --agent | --max-turns) refuse "$1" 'aider only' ;;
-    --think) refuse "$1" 'thinking is chosen by the model alias' ;;
     --red-lint-ok) refuse "$1" 'GREEN expects no lint error' ;;
     *) usage ;;
   esac
@@ -105,10 +117,29 @@ is_count() { case $2 in '' | *[!0-9]*) echo "$1: a whole number, not '$2'" >&2; 
 is_count --num-ctx "$NUM_CTX"; is_count --timeout "$TIMEOUT"; is_count --map-tokens "$MAP_TOKENS"
 NUM_CTX=$((10#$NUM_CTX)) TIMEOUT=$((10#$TIMEOUT))
 [ "$NUM_CTX" -gt 0 ] || { echo "--num-ctx: above 0" >&2; exit 2; }
-PROVIDER=openai
-[ -n "$DS4_DIR" ] && export OPENAI_API_BASE=${OPENAI_API_BASE:-http://127.0.0.1:8000/v1}
-[ -n "${OPENAI_API_BASE:-}" ] || { echo "OPENAI_API_BASE is not set (e.g. http://127.0.0.1:8000/v1), or pass --ds4-dir" >&2; exit 2; }
-export OPENAI_API_KEY=${OPENAI_API_KEY:-local}
+case $BACKEND in
+  ollama) PROVIDER=ollama_chat
+    case $THINK in '' | true | false | low | medium | high) ;; *) echo "--think: true, false, low, medium or high, not $THINK" >&2; exit 2 ;; esac
+    [ -z "$DS4_DIR" ] || { echo "--ds4-dir needs --backend openai" >&2; exit 2; } ;;
+  openai) PROVIDER=openai
+    [ -z "$THINK" ] || refuse --think 'with --backend openai thinking is chosen by the model alias'
+    [ -n "$DS4_DIR" ] && export OPENAI_API_BASE=${OPENAI_API_BASE:-http://127.0.0.1:8000/v1}
+    [ -n "${OPENAI_API_BASE:-}" ] || { echo "OPENAI_API_BASE is not set (e.g. http://127.0.0.1:8000/v1), or pass --ds4-dir" >&2; exit 2; }
+    export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
+  *) echo "--backend: openai or ollama, not $BACKEND" >&2; exit 2 ;;
+esac
+SAMPLING_TEMP='' SAMPLING_EXTRA=()
+for kv in $SAMPLING; do
+  v=${kv#*=}; v=${v#-}  # a number, negative too (presence_penalty=-0.5)
+  case $kv in =* | *=*=* | *=) v=x ;; *=*) ;; *) v=x ;; esac
+  case $v in '' | *[!0-9.]*) echo "--sampling: KEY=NUMBER pairs, not '$kv'" >&2; exit 2 ;; esac
+  case $kv in
+    temperature=*) SAMPLING_TEMP=${kv#*=} ;;
+    *) SAMPLING_EXTRA+=("${kv%%=*}: ${kv#*=}") ;;
+  esac
+done
+# Without temperature aider still sends temperature 0: the greedy decoding this flag avoids.
+[ -z "$SAMPLING" ] || [ -n "$SAMPLING_TEMP" ] || { echo "--sampling needs temperature=T (aider sends temperature 0 without it)" >&2; exit 2; }
 [ -f "$BRIEF" ] || { echo "--brief $BRIEF: no such file" >&2; exit 2; }
 BRIEF=$(cd "$(dirname -- "$BRIEF")" && pwd)/$(basename "$BRIEF")
 REPO=$(git -C "${REPO:-.}" rev-parse --show-toplevel)
@@ -154,14 +185,23 @@ done <<< "$kinds"
 brief_list() {
   python3 - "$BRIEF" <<'PY'
 import re, sys
-for line in open(sys.argv[1], encoding="utf-8"):
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+for i, line in enumerate(lines):
     hit = re.search(r"You may edit ONLY these files:\s*(.*)|^\s*[-*]?\s*Files:\s*(.*)", line)
     if not hit:
         continue
     text = hit.group(1) if hit.group(1) is not None else hit.group(2)
+    # A list that wraps: the indented lines below that start no new item carry it on.
+    for more in lines[i + 1:]:
+        if not more[:1].isspace() or not more.strip() or more.strip()[0] in "-*#":
+            break
+        text += " " + more.strip()
+    # The list ends with its sentence: a file named after it is no file to edit. An aside in
+    # parentheses ("(both new)") names no file either.
+    text = re.sub(r"\([^()`]*\)", " ", text)
+    text = re.split(r"\.(?:\s|$)", text)[0]
     names = re.findall(r"`([^`]+)`", text)
     if not names:
-        text = re.split(r"\.(?:\s|$)", text)[0]
         names = [w for w in re.split(r"[,\s]+", text) if w and w.lower() != "and"]
     print("\n".join(names))
     break
@@ -281,35 +321,42 @@ done
 # no one to ask (scripts/gpu_turn.sh; the EXIT trap above releases the turn). A server on another
 # machine uses its own GPU: gpu_turn.sh takes no turn for it. The checks above need no GPU, so a
 # wrong argument stops the run before the wait.
-ds4_port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "${OPENAI_API_BASE:-}")
-ds4_port=${ds4_port:-8000}
-stage 'waiting for the GPU'
-bash "$SCRIPT_DIR/gpu_turn.sh" take --for ds4 --api-base "${OPENAI_API_BASE:-}" --pid $$ --stage "$OUT/stage" >&2 ||
-  { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
-# --ds4-dir: start the server when it does not answer (it is stopped by the EXIT trap above).
-if [ -n "$DS4_DIR" ] && ! curl -sf -m 5 "$OPENAI_API_BASE/models" > /dev/null; then
-  stage 'starting ds4'
-  SERVER_STARTED=yes
-  DS4_PORT=$ds4_port DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
-    bash "$SCRIPT_DIR/ds4_server.sh" up --dir "$DS4_DIR" >&2 || { echo "ds4 did not start (see above)" >&2; exit 2; }
-fi
+if [ "$BACKEND" = ollama ]; then
+  ollama show "$MODEL" > /dev/null || { echo "model $MODEL not in ollama list" >&2; exit 2; }
+  stage 'waiting for the GPU'
+  bash "$SCRIPT_DIR/gpu_turn.sh" take --for ollama --pid $$ --stage "$OUT/stage" >&2 ||
+    { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
+else
+  ds4_port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "${OPENAI_API_BASE:-}")
+  ds4_port=${ds4_port:-8000}
+  stage 'waiting for the GPU'
+  bash "$SCRIPT_DIR/gpu_turn.sh" take --for ds4 --api-base "${OPENAI_API_BASE:-}" --pid $$ --stage "$OUT/stage" >&2 ||
+    { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
+  # --ds4-dir: start the server when it does not answer (it is stopped by the EXIT trap above).
+  if [ -n "$DS4_DIR" ] && ! curl -sf -m 5 "$OPENAI_API_BASE/models" > /dev/null; then
+    stage 'starting ds4'
+    SERVER_STARTED=yes
+    DS4_PORT=$ds4_port DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
+      bash "$SCRIPT_DIR/ds4_server.sh" up --dir "$DS4_DIR" >&2 || { echo "ds4 did not start (see above)" >&2; exit 2; }
+  fi
 
-# The server lists its models; an alias is a listed id with a suffix (-reasoner) or an org
-# prefix (org/id). Each line: the id, then the window the server reports for it.
-ids=$(curl -sf "$OPENAI_API_BASE/models" | python3 -c 'import json,sys; [print("%s\t%s" % (m["id"], m.get("context_length", ""))) for m in json.load(sys.stdin).get("data", [])]') ||
-  { echo "no answer from $OPENAI_API_BASE/models: is the server running?" >&2; exit 2; }
-known='' server_ctx=''
-while IFS=$'\t' read -r id ctx; do
-  [ -z "$id" ] && continue
-  case $MODEL in "$id" | "$id"-* | */"$id" | */"$id"-*) known=yes; server_ctx=$ctx ;; esac
-done <<< "$ids"
-[ -n "$known" ] || { echo "model $MODEL not served at $OPENAI_API_BASE (it lists: $(cut -f1 <<< "$ids" | tr '\n' ' '))" >&2; exit 2; }
-if [ -n "$server_ctx" ] && [ "$server_ctx" != "$NUM_CTX" ]; then
-  echo "--num-ctx $NUM_CTX, but the server's window is $server_ctx: pass --num-ctx $server_ctx" >&2
-  exit 2
+  # The server lists its models; an alias is a listed id with a suffix (-reasoner) or an org
+  # prefix (org/id). Each line: the id, then the window the server reports for it.
+  ids=$(curl -sf "$OPENAI_API_BASE/models" | python3 -c 'import json,sys; [print("%s\t%s" % (m["id"], m.get("context_length", ""))) for m in json.load(sys.stdin).get("data", [])]') ||
+    { echo "no answer from $OPENAI_API_BASE/models: is the server running?" >&2; exit 2; }
+  known='' server_ctx=''
+  while IFS=$'\t' read -r id ctx; do
+    [ -z "$id" ] && continue
+    case $MODEL in "$id" | "$id"-* | */"$id" | */"$id"-*) known=yes; server_ctx=$ctx ;; esac
+  done <<< "$ids"
+  [ -n "$known" ] || { echo "model $MODEL not served at $OPENAI_API_BASE (it lists: $(cut -f1 <<< "$ids" | tr '\n' ' '))" >&2; exit 2; }
+  if [ -n "$server_ctx" ] && [ "$server_ctx" != "$NUM_CTX" ]; then
+    echo "--num-ctx $NUM_CTX, but the server's window is $server_ctx: pass --num-ctx $server_ctx" >&2
+    exit 2
+  fi
+  # The live server's log (its speed lines), whichever skill started the server.
+  [ -n "$DS4_DIR" ] || pgrep -x ds4-server > /dev/null && echo "ds4 log: $(bash "$SCRIPT_DIR/ds4_server.sh" log)" >&2
 fi
-# The live server's log (its speed lines), whichever skill started the server.
-[ -n "$DS4_DIR" ] || pgrep -x ds4-server > /dev/null && echo "ds4 log: $(bash "$SCRIPT_DIR/ds4_server.sh" log)" >&2
 
 
 # snap DIR: a copy of each --write file under OUT/DIR.
@@ -343,25 +390,40 @@ cut -c4- "$OUT/status-before.txt" | while IFS= read -r p; do
   fi
 done
 
-# Model settings: no cost; the server has its window and thinking fixed at its side.
+# Model settings: no cost; with Ollama a pinned window, with a server its window and thinking
+# fixed at its side; the sampling from --sampling, else Qwen's thinking sampling for a server.
 {
   echo "- name: $PROVIDER/$MODEL"
   echo "  edit_format: $EDIT_FORMAT"
   echo "  use_repo_map: $([ "$MAP_TOKENS" = 0 ] && echo false || echo true)"
-  # Qwen's sampling for thinking mode. Without it aider sends temperature 0, and a thinking
-  # model decoded greedily repeats one passage of its thinking until the window is full.
-  echo "  use_temperature: 0.6"
-  echo "  extra_params:"
-  echo "    top_p: 0.95"
-  echo "    top_k: 20"
-  echo "    min_p: 0"
+  temp=$SAMPLING_TEMP extra=()
+  [ "$BACKEND" = ollama ] && extra+=("num_ctx: $NUM_CTX")
+  [ "$BACKEND" = ollama ] && [ -n "$THINK" ] && extra+=("think: $THINK")
+  if [ -n "$SAMPLING" ]; then
+    extra+=(${SAMPLING_EXTRA[@]+"${SAMPLING_EXTRA[@]}"})
+  elif [ "$BACKEND" = openai ]; then
+    # Qwen's sampling for thinking mode. Without it aider sends temperature 0, and a thinking
+    # model decoded greedily repeats one passage of its thinking until the window is full.
+    temp=0.6 extra+=("top_p: 0.95" "top_k: 20" "min_p: 0")
+  fi
+  [ -n "$temp" ] && echo "  use_temperature: $temp"
+  if [ ${#extra[@]} -gt 0 ]; then
+    echo "  extra_params:"
+    for e in "${extra[@]}"; do echo "    $e"; done
+  fi
 } > "$OUT/model-settings.yml"
 cat > "$OUT/model-metadata.json" <<EOF
 {"$PROVIDER/$MODEL": {"max_input_tokens": $NUM_CTX, "max_output_tokens": 16384,
   "input_cost_per_token": 0, "output_cost_per_token": 0,
   "litellm_provider": "$PROVIDER", "mode": "chat"}}
 EOF
-MODEL_LINE="$MODEL on $OPENAI_API_BASE (window $NUM_CTX, the server's; thinking by the alias; sampling: temperature 0.6, top_p 0.95, top_k 20, min_p 0)"
+if [ "$BACKEND" = ollama ]; then
+  MODEL_LINE="$MODEL on Ollama (num_ctx $NUM_CTX, think ${THINK:-model default})"
+else
+  MODEL_LINE="$MODEL on $OPENAI_API_BASE (window $NUM_CTX, the server's; thinking by the alias)"
+  [ -n "$SAMPLING" ] || MODEL_LINE="$MODEL_LINE; sampling: temperature 0.6, top_p 0.95, top_k 20, min_p 0"
+fi
+[ -z "$SAMPLING" ] || MODEL_LINE="$MODEL_LINE; sampling: $SAMPLING"
 
 args=(--model "$PROVIDER/$MODEL" --model-settings-file "$OUT/model-settings.yml"
   --model-metadata-file "$OUT/model-metadata.json" --edit-format "$EDIT_FORMAT"
@@ -371,6 +433,10 @@ args=(--model "$PROVIDER/$MODEL" --model-settings-file "$OUT/model-settings.yml"
   --analytics-disable --no-check-update --no-show-release-notes --no-fancy-input --no-pretty
   --chat-history-file "$OUT/chat.md" --input-history-file "$OUT/input.txt"
   --llm-history-file "$OUT/llm.txt")
+# aider's API timeout (litellm's default is 600 s): a server that sends the whole reply at the end
+# (Ollama's MLX runner, even when streaming) would be cut and asked again from the start. It
+# follows --timeout; with none, a day.
+args+=(--timeout "$([ "$TIMEOUT" -gt 0 ] && echo "$TIMEOUT" || echo 86400)")
 for f in "${WRITE[@]}"; do args+=(--file "$f"); done
 for f in ${READ[@]+"${READ[@]}"}; do args+=(--read "$f"); done
 
@@ -412,7 +478,8 @@ stage aider
 # one exception is an edit outside --write: the watcher below stops aider at once (fail fast).
 set +eu
 # Unbuffered, so the reply reaches run.log as it streams and `tail -f` shows it live.
-PYTHONUNBUFFERED=1 perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$TIMEOUT" "${AGENT_CMD[@]}" > "$OUT/run.log" 2>&1 &
+PYTHONUNBUFFERED=1 OLLAMA_API_BASE=${OLLAMA_API_BASE:-http://127.0.0.1:11434} \
+  perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$TIMEOUT" "${AGENT_CMD[@]}" > "$OUT/run.log" 2>&1 &
 aider_pid=$!
 stop_agent() { kill -TERM "$aider_pid" 2> /dev/null; sleep 3; kill -KILL "$aider_pid" 2> /dev/null; }
 boundary='' LOOP='' tick=0
@@ -607,6 +674,16 @@ nlines() { wc -l < "$1" | tr -d ' '; }
 # No code written and the tests pass: the test command does not run the RED tests (a filter
 # that matches nothing), or they were never red.
 [ -s "$OUT/code.diff" ] || FINDINGS+=("no --write file changed (code.diff is empty): do the RED tests run, and fail without the code?")
+# With two or more files, a model may write the first and leave another as it was.
+if [ ${#WRITE[@]} -gt 1 ] && [ -s "$OUT/code.diff" ]; then
+  for f in "${WRITE[@]}"; do
+    if [ ! -f "$f" ]; then
+      FINDINGS+=("$f is missing after the run: its code was not written")
+    elif [ -f "$OUT/before/$f" ] && cmp -s -- "$OUT/before/$f" "$f"; then
+      FINDINGS+=("$f is unchanged by the run: its code was not written")
+    fi
+  done
+fi
 [ "$rc" = 142 ] && FINDINGS+=("aider stopped by --timeout after ${TIMEOUT}s")
 [ -n "$LOOP" ] && { read -r _ n k l <<< "$LOOP"; FINDINGS+=("thinking loop: a block of $n lines repeated $k times from line $l of run.log; aider stopped after ${secs}s"); }
 [ -z "$LOOP" ] && [ "$rc" != 0 ] && [ "$rc" != 142 ] && FINDINGS+=("aider exited $rc (run.log)")

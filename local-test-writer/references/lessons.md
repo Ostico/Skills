@@ -7,7 +7,8 @@ grep it, never read it whole.
 
 | Model | Backend | Speed | Verdict |
 |---|---|---|---|
-| Qwen3.8-Flash-Next Q2, `-nothink` | ds4 | 24 tok/s, 2.5x the 27B | default, tests level or better |
+| inkling-2-mini, sampling temp 1 | Ollama | about 40 tok/s, 803-1208 s on a hard task | default: mutants caught 67% (mean of 3) on a two-file task; 1 run of 3 left a file empty |
+| Qwen3.8-Flash-Next Q2, `-nothink` | ds4 | 24 tok/s, 2.5x the 27B | fast fallback: tests level with the 27B or better; 43% mutants (mean of 2) on the same task |
 | Flash-Next `-reasoner` | ds4 | 8x slower | tests no better |
 | qwen3.8:27b-q8_0, thinking off | Ollama | 9.6 tok/s | fallback |
 | qwen3.6:27b-q8_0 | Ollama | thinking on 1289 s, off 363 s | same tests |
@@ -15,7 +16,7 @@ grep it, never read it whole.
 | qwen3-coder 30B Q4 | Ollama | 156 s | 2 of 6 usable |
 | DeepSeek-V4-Flash Q2 | ds4 | | worse than the 27B, a repetition loop |
 
-(findings 2026-11-01, 2026-11-02, 2026-11-04)
+(findings 2026-11-01, 2026-11-02, 2026-11-04, 2026-11-28)
 
 ## aider vs pi
 

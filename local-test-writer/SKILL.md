@@ -43,14 +43,20 @@ the run: spread over several files, the model made the first file's edits and st
 
 ## Step 2: Prerequisites (once per machine)
 
-Two backends; pick one per machine and say which:
-- **ds4** (the default when the machine has it): `Qwen3.8-Flash-Next-Q2.gguf` served by
-  `ds4-server` (github.com/antirez/ds4), thinking off through the `qwen3.8-flash-next-nothink`
-  alias. About 2.5 times faster than the 27B on Ollama, with tests as good or better
-  (`lessons.md`). It needs 64 GB of RAM and about 140 GB on a local SSD: the weights are larger
-  than RAM and stream from the disk.
-- **Ollama** (the fallback): a dense coding model of about 27B; the default is
-  `qwen3.8:27b-q8_0` (30 GB, no streaming).
+Three models on two backends; say which one a run uses:
+- **inkling-2-mini on Ollama** (the default): MLX, 20 GB; mixture-of-experts, 26.4B
+  parameters, its middle layers run three times per token. It reasons inside those loops, so
+  its reasoning cannot be turned off; it runs with thinking at its default level (no
+  `--think`). Window 262144, through the variant below. On a hard two-file benchmark task its
+  tests caught 41, 39 and 21 of 42 mutants in three runs (mean 67%); the 21 run wrote one file
+  and left the other empty, so check every `--write` file (Step 5).
+- **ds4 with `qwen3.8-flash-next-nothink`** (the fast fallback): `Qwen3.8-Flash-Next-Q2.gguf`
+  served by `ds4-server` (github.com/antirez/ds4), thinking off through that alias. About 2.5
+  times faster than the 27B on Ollama, with tests as good or better (`lessons.md`). On the same
+  benchmark task: 36 of 42 mutants, then 0 (a broken file); mean 43%. It needs 64 GB of RAM
+  and about 140 GB on a local SSD: the weights are larger than RAM and stream from the disk.
+- **A dense coding model of about 27B on Ollama** (the last resort): `qwen3.8:27b-q8_0`
+  (30 GB, no streaming), thinking off.
 
 The mixture-of-experts `qwen3.6:35b-a3b` (3B active parameters) failed on async and
 child-process tests; Flash-Next, also mixture-of-experts, did not. Judge a model by its measured runs
@@ -102,11 +108,13 @@ unload first.
   aider then applies none of its edits ("has hit a token limit!"), and the runner reports that
   too. Leave the reply room: brief and `--read` files well under the window.
 
-Ollama (the fallback):
+Ollama:
 - `OLLAMA_NUM_PARALLEL=1` in Ollama's server environment (the KV cache multiplies by it);
   Ollama.app reads it only at start.
-- A variant that pins the window and the card's sampling values for the thinking mode in use.
-  Thinking off is the default: it ran 3 to 5 times faster with no better tests.
+- A variant that pins the window. Sampling values in it apply outside aider only: in a run,
+  `--sampling` carries them (below).
+  A Qwen model runs with thinking off: it ran 3 to 5 times faster with no better tests.
+  inkling's thinking cannot be turned off.
 
   ```bash
   python3 scripts/ctx_budget.py <model>       # largest window that fits now
@@ -114,13 +122,22 @@ Ollama (the fallback):
     temperature=0.7 top_p=0.8 top_k=20 min_p=0 presence_penalty=1.5 repeat_penalty=1
   ```
 
+  For inkling-2-mini: `bash scripts/make_ctx_variant.sh inkling-2-mini 262144
+  inkling-2-mini-256k`, and its sampling through the runner: `--sampling "temperature=1 top_p=1
+  top_k=0 min_p=0 repeat_penalty=1"` (its generation_config sets temperature 1.0; Unsloth's guide
+  adds no truncation). A Modelfile temperature never applies: aider sends temperature 0 with
+  every request, and the request wins. Greedy, inkling looped on 3 tasks out of 3. Its reasoning streams into
+  the run log (`lmw-log` shows it live). At `--think none` it still reasoned, but streamed
+  nothing until the end, so aider cut it at litellm's 600 s; the runner now gives aider an API
+  timeout as long as `--timeout`.
+
   The variant shares the base weights; the script fails if the chat format (`RENDERER`,
   `PARSER`, `TEMPLATE`) changed. A window that changes between requests makes Ollama reload
   the model, and Ollama cuts the start of an over-long prompt without an error.
-- Before a run, check `ollama list` for the variant itself, not only `ollama ps`: a deleted
-  variant was found missing only when the run was due.
+- The runner checks the variant with `ollama show` before it waits for the GPU: a missing one
+  stops the run at once (exit 2).
 
-A run takes the GPU and 36 to 48 GB for 5 to 20 minutes. A ds4 server and a loaded Ollama
+A run takes the GPU and 20 to 48 GB for 5 to 20 minutes. A ds4 server and a loaded Ollama
 model do not fit together, nor do two large Ollama models. The runner takes its turn on the GPU
 by itself (`scripts/gpu_turn.sh`), with no one to ask:
 - It queues behind the other runs of both skills.
@@ -229,14 +246,16 @@ instruction to return the run report of Step 5 and nothing else. Show that repor
 it is.
 
 ```bash
-# ds4
-bash scripts/run_aider_tests.sh --backend openai --ds4-dir <ds4 checkout> \
-  --model qwen3.8-flash-next-nothink --num-ctx 131072 --brief <brief.md> \
+# inkling-2-mini on Ollama (thinking at its default)
+bash scripts/run_aider_tests.sh --model inkling-2-mini-256k --num-ctx 262144 \
+  --sampling 'temperature=1 top_p=1 top_k=0 min_p=0 repeat_penalty=1' --brief <brief.md> \
   --write <test file> [--write ...] --read <path> [--read ...] \
   --fix-cmd '<formatter and lint --fix on the test files>' \
   --test-cmd '<command that runs only those tests>' --test-dir <dir> [--out <dir>]
 # --test-dir: the folder both commands run in (their cwd), not the tests' folder
-# Ollama: the same with --model qwen3.8-27b-nothink-120k --num-ctx 122880 --think false
+# ds4: the same with --backend openai --ds4-dir <ds4 checkout>
+#      --model qwen3.8-flash-next-nothink --num-ctx 131072, with no --sampling
+# 27B: --model qwen3.8-27b-nothink-120k --num-ctx 122880 --think false, with no --sampling
 ```
 
 Build the command from this step and Step 2 each time, never from a past run's command: the
@@ -296,7 +315,9 @@ a draft and its final version, are no loop.
 With a `*reasoner*` alias the runner sends Qwen's thinking sampling (temperature 0.6, top_p
 0.95, top_k 20, min_p 0); aider alone sends temperature 0, and a greedy thinking run looped
 until the window was full. The `-nothink` alias stays greedy (temperature 0): every measured
-test run used it with no loop, and the loop guard covers it. Everything the runner finds goes under "Findings" in `report.md`, and
+test run used it with no loop, and the loop guard covers it. A thinking model on Ollama needs
+`--sampling "temperature=T top_p=P ..."` with its card's values (Qwen thinking: `temperature=0.6
+top_p=0.95 top_k=20 min_p=0`): without it the run is greedy, whatever its Modelfile says. Everything the runner finds goes under "Findings" in `report.md`, and
 expected facts (a `--write` file dirty before the run, one not named like a test file, a SEARCH
 block fixed on aider's retry) under "Notes", which `review_stats.py` does not count; it exits 0;
 it exits 2 only when no run can start (bad arguments, the model not in Ollama or not served by
@@ -366,6 +387,10 @@ Fix every runner finding, whatever the model left (none of them fails the run):
 - a reply loop: the run wrote no test; report it, and a rerun is the user's call (Step 4);
 - aider failed, stopped by `--timeout`, or no test added: write yourself every test the plan
   names that is missing (they count as added in review);
+- a `--write` file missing, empty or unchanged after the run: the model wrote the other files
+  and stopped. Check every `--write` file for its tests even without this finding (the runner
+  reports it only for two or more files). Recommend a rerun on that file alone (a brief naming
+  only that file); the rerun is the user's call, and without it you write that file's tests;
 - the prompt is longer than the window: the model saw nothing (ds4) or a prompt cut at its start
   (Ollama). Write the tests yourself as above, and say in the report how much to cut (fewer
   `--read` files, a plan section instead of the plan) before the user's next run;

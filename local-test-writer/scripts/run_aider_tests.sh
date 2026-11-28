@@ -9,6 +9,7 @@
 #                      [--fix-cmd CMD] [--test-cmd CMD] [--test-dir DIR] [--out DIR] [--lang js|php|none]
 #                      [--backend ollama|openai] [--ds4-dir DIR] [--keep-server]
 #                      [--agent aider|pi] [--max-turns 40] [--red-lint-ok RULE,RULE]
+#                      [--sampling "temperature=1 top_p=1 top_k=0 min_p=0"]
 #
 # --agent pi drives the model with pi (tools read, grep, find, ls, edit, write; no bash) instead
 # of aider: it reads more of the repo on its own and never drops a reply's edits, at more turns
@@ -71,7 +72,7 @@ usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" >&2; exit 2; }
 
 BRIEF='' MODEL='' NUM_CTX='' REPO='' LANGUAGE=English EDIT_FORMAT=diff MAP_TOKENS=0 TIMEOUT=0
 TEST_CMD='' TEST_DIR='' OUT='' THINK='' FIX_CMD='' TEST_LANG='' BACKEND=ollama
-DS4_DIR='' KEEP_SERVER=no SERVER_STARTED=no AGENT=aider MAX_TURNS=40 RED_LINT_OK=''
+DS4_DIR='' KEEP_SERVER=no SERVER_STARTED=no AGENT=aider MAX_TURNS=40 RED_LINT_OK='' SAMPLING=''
 FINDINGS=()  # problems the review fixes: review_stats.py counts them
 NOTES=()     # expected facts of the run, reported apart: not counted, no effect on the status
 SCRIPT_DIR=$(cd "$(dirname -- "$0")" && pwd -P)
@@ -105,6 +106,7 @@ while [ $# -gt 0 ]; do
     --agent) AGENT=$2; shift 2 ;;
     --max-turns) MAX_TURNS=$2; shift 2 ;;
     --red-lint-ok) RED_LINT_OK=$2; shift 2 ;;
+    --sampling) SAMPLING=$2; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -113,6 +115,24 @@ done
 is_count() { case $2 in '' | *[!0-9]*) echo "$1: a whole number, not '$2'" >&2; exit 2 ;; esac; }
 is_count --num-ctx "$NUM_CTX"; is_count --timeout "$TIMEOUT"; is_count --map-tokens "$MAP_TOKENS"
 is_count --max-turns "$MAX_TURNS"
+# --sampling "temperature=T top_p=P ...": the model's own sampling, sent with every request (aider
+# alone sends temperature 0, and a thinking model decoded greedily can repeat one passage until
+# the reply-loop check stops it). temperature goes to aider's use_temperature, every other key
+# to the request as is (Ollama reads top_k, min_p, repeat_penalty from it). It replaces the
+# default the script picks for a ds4 reasoner alias. aider only.
+SAMPLING_TEMP='' SAMPLING_EXTRA=()
+for kv in $SAMPLING; do
+  v=${kv#*=}; v=${v#-}  # a number, negative too (presence_penalty=-0.5)
+  case $kv in =* | *=*=* | *=) v=x ;; *=*) ;; *) v=x ;; esac
+  case $v in '' | *[!0-9.]*) echo "--sampling: KEY=NUMBER pairs, not '$kv'" >&2; exit 2 ;; esac
+  case $kv in
+    temperature=*) SAMPLING_TEMP=${kv#*=} ;;
+    *) SAMPLING_EXTRA+=("${kv%%=*}: ${kv#*=}") ;;
+  esac
+done
+# Without temperature aider still sends temperature 0: the greedy decoding this flag avoids.
+[ -z "$SAMPLING" ] || [ -n "$SAMPLING_TEMP" ] || { echo "--sampling needs temperature=T (aider sends temperature 0 without it)" >&2; exit 2; }
+[ -z "$SAMPLING" ] || [ "$AGENT" = aider ] || { echo "--sampling works with --agent aider only" >&2; exit 2; }
 NUM_CTX=$((10#$NUM_CTX)) TIMEOUT=$((10#$TIMEOUT)) MAX_TURNS=$((10#$MAX_TURNS))
 [ "$NUM_CTX" -gt 0 ] || { echo "--num-ctx: above 0" >&2; exit 2; }
 case $BACKEND in
@@ -170,14 +190,23 @@ fi
 brief_list() {
   python3 - "$BRIEF" <<'PY'
 import re, sys
-for line in open(sys.argv[1], encoding="utf-8"):
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+for i, line in enumerate(lines):
     hit = re.search(r"You may edit ONLY these files:\s*(.*)|^\s*[-*]?\s*Files:\s*(.*)", line)
     if not hit:
         continue
     text = hit.group(1) if hit.group(1) is not None else hit.group(2)
+    # A list that wraps: the indented lines below that start no new item carry it on.
+    for more in lines[i + 1:]:
+        if not more[:1].isspace() or not more.strip() or more.strip()[0] in "-*#":
+            break
+        text += " " + more.strip()
+    # The list ends with its sentence: a file named after it is no file to edit. An aside in
+    # parentheses ("(both new)") names no file either.
+    text = re.sub(r"\([^()`]*\)", " ", text)
+    text = re.split(r"\.(?:\s|$)", text)[0]
     names = re.findall(r"`([^`]+)`", text)
     if not names:
-        text = re.split(r"\.(?:\s|$)", text)[0]
         names = [w for w in re.split(r"[,\s]+", text) if w and w.lower() != "and"]
     print("\n".join(names))
     break
@@ -391,21 +420,22 @@ done
   echo "- name: $PROVIDER/$MODEL"
   echo "  edit_format: $EDIT_FORMAT"
   echo "  use_repo_map: $([ "$MAP_TOKENS" = 0 ] && echo false || echo true)"
-  if [ "$BACKEND" = ollama ]; then
-    echo "  extra_params:"
-    echo "    num_ctx: $NUM_CTX"
-    [ -n "$THINK" ] && echo "    think: $THINK"
-  fi
   # A thinking alias gets Qwen's sampling for thinking mode: aider alone sends temperature 0,
   # and a thinking model decoded greedily repeats one passage until the window is full. The
-  # nothink alias stays greedy, as every measured test run was.
-  if [ "$BACKEND" = openai ]; then case $MODEL in *reasoner*)
-    echo "  use_temperature: 0.6"
-    echo "  extra_params:"
-    echo "    top_p: 0.95"
-    echo "    top_k: 20"
-    echo "    min_p: 0" ;;
+  # nothink alias stays greedy, as every measured test run was. --sampling replaces it.
+  temp=$SAMPLING_TEMP extra=()
+  [ "$BACKEND" = ollama ] && extra+=("num_ctx: $NUM_CTX")
+  [ "$BACKEND" = ollama ] && [ -n "$THINK" ] && extra+=("think: $THINK")
+  if [ -n "$SAMPLING" ]; then
+    extra+=(${SAMPLING_EXTRA[@]+"${SAMPLING_EXTRA[@]}"})
+  elif [ "$BACKEND" = openai ]; then case $MODEL in *reasoner*)
+    temp=0.6 extra+=("top_p: 0.95" "top_k: 20" "min_p: 0") ;;
   esac; fi
+  [ -n "$temp" ] && echo "  use_temperature: $temp"
+  if [ ${#extra[@]} -gt 0 ]; then
+    echo "  extra_params:"
+    for e in "${extra[@]}"; do echo "    $e"; done
+  fi
 } > "$OUT/model-settings.yml"
 cat > "$OUT/model-metadata.json" <<EOF
 {"$PROVIDER/$MODEL": {"max_input_tokens": $NUM_CTX, "max_output_tokens": 16384,
@@ -416,8 +446,9 @@ if [ "$BACKEND" = ollama ]; then
   MODEL_LINE="$MODEL on Ollama (num_ctx $NUM_CTX, think ${THINK:-model default})"
 else
   MODEL_LINE="$MODEL on $OPENAI_API_BASE (window $NUM_CTX, the server's; thinking by the alias)"
-  case $MODEL in *reasoner*) MODEL_LINE="$MODEL_LINE; sampling: temperature 0.6, top_p 0.95, top_k 20, min_p 0" ;; esac
+  [ -n "$SAMPLING" ] || case $MODEL in *reasoner*) MODEL_LINE="$MODEL_LINE; sampling: temperature 0.6, top_p 0.95, top_k 20, min_p 0" ;; esac
 fi
+[ -z "$SAMPLING" ] || MODEL_LINE="$MODEL_LINE; sampling: $SAMPLING"
 
 args=(--model "$PROVIDER/$MODEL" --model-settings-file "$OUT/model-settings.yml"
   --model-metadata-file "$OUT/model-metadata.json" --edit-format "$EDIT_FORMAT"
@@ -427,6 +458,10 @@ args=(--model "$PROVIDER/$MODEL" --model-settings-file "$OUT/model-settings.yml"
   --analytics-disable --no-check-update --no-show-release-notes --no-fancy-input --no-pretty
   --chat-history-file "$OUT/chat.md" --input-history-file "$OUT/input.txt"
   --llm-history-file "$OUT/llm.txt")
+# aider's API timeout (litellm's default is 600 s): a server that sends the whole reply at the end
+# (Ollama's MLX runner, even when streaming) would be cut and asked again from the start. It
+# follows --timeout; with none, a day.
+args+=(--timeout "$([ "$TIMEOUT" -gt 0 ] && echo "$TIMEOUT" || echo 86400)")
 for f in "${WRITE[@]}"; do args+=(--file "$f"); done
 for f in ${READ[@]+"${READ[@]}"}; do args+=(--read "$f"); done
 
@@ -719,6 +754,17 @@ fi
 [ -s "$OUT/placeholders.txt" ] && FINDINGS+=("$(wc -l < "$OUT/placeholders.txt" | tr -d ' ') suspected placeholder line(s) (placeholders.txt)")
 [ -s "$OUT/thinking-comments.txt" ] && FINDINGS+=("$(wc -l < "$OUT/thinking-comments.txt" | tr -d ' ') line(s) of reasoning left in comments (thinking-comments.txt)")
 [ "$added_tests" = 0 ] && FINDINGS+=("no test added")
+# With two or more files, a model may write the first and leave another empty or as it was,
+# while the total count still looks fine.
+if [ ${#WRITE[@]} -gt 1 ] && [ "$added_tests" != 0 ]; then
+  for f in "${WRITE[@]}"; do
+    if ! grep -q '[^[:space:]]' -- "$f" 2> /dev/null; then
+      FINDINGS+=("$f is missing or empty after the run: its tests were not written")
+    elif [ -f "$OUT/before/$f" ] && cmp -s -- "$OUT/before/$f" "$f"; then
+      FINDINGS+=("$f is unchanged by the run: its tests were not written")
+    fi
+  done
+fi
 # A prompt longer than the window: aider warns and still exits 0; an OpenAI-compatible server
 # answers 400 (ds4: context_length_exceeded), Ollama cuts the start of the prompt.
 over=$(grep -h -o -E 'estimated chat context of [0-9,]+ tokens exceeds the [0-9,]+ token limit|Prompt has [0-9]+ tokens, but the configured context size is [0-9]+' "$OUT/run.log" | head -2 | tr '\n' ';')
