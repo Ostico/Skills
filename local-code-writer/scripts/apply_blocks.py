@@ -6,6 +6,7 @@ Usage: apply_blocks.py RUN_LOG FILE [FILE ...]
        apply_blocks.py --retry-empty RUN_LOG
        apply_blocks.py --count RUN_LOG
        apply_blocks.py --loop RUN_LOG
+       apply_blocks.py --fix-reply RUN_LOG
 
 Run from the repo root. FILE are the only paths a block may change (the runner's --write
 files); a block for any other path is skipped and reported. The reply used is the last turn of
@@ -38,6 +39,11 @@ there in a row, L its first line in run.log. Else "no". Copies with other text b
 not count: a thinking reply drafts the code, reviews it, drafts it again and then writes it in
 its answer, so three copies of the same code far apart are its normal shape. Blocks of mostly
 blank lines are not counted, nor the copies in aider's failure reports.
+
+--fix-reply prints "fix <N>" while the model writes its reply to the Nth failing test run of
+aider's test loop (run_green.sh --iterate): the last of aider's "Tokens:" lines and its
+"Added <n> lines of output to the chat." lines is one of the latter, and N counts those. Else
+"none" (the first reply, or a reply that has ended).
 """
 import os
 import re
@@ -47,6 +53,7 @@ SEARCH, DIVIDER, REPLACE = "<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE"
 # aider's report of blocks that did not match: its first line, and the lines that can end it
 # (the last one present ends it; the model's retry follows).
 FAILED = re.compile(r"^# \d+ SEARCH/REPLACE blocks? failed to match!")
+TEST_OUTPUT = re.compile(r"^Added \d+ lines? of output to the chat\.$")
 FAILED_END = ("Just reply with fixed versions", "Don't re-send them.",
               "The SEARCH section must exactly match")
 
@@ -218,6 +225,17 @@ def apply(path, search, replace):
     return None
 
 
+def fix_reply(text):
+    """N while the model answers aider's Nth failing test run, else 0."""
+    runs, open_run = 0, False
+    for line in text.splitlines():
+        if TEST_OUTPUT.match(line):
+            runs, open_run = runs + 1, True
+        elif line.startswith("Tokens:"):
+            open_run = False
+    return runs if open_run else 0
+
+
 def main(argv):
     if argv[:1] == ["--retry-empty"] and len(argv) == 2 and os.path.exists(argv[1]):
         print("yes" if retry_empty(open(argv[1], encoding="utf-8").read()) else "no")
@@ -228,6 +246,10 @@ def main(argv):
     if argv[:1] == ["--loop"] and len(argv) == 2 and os.path.exists(argv[1]):
         found = find_loop(open(argv[1], encoding="utf-8", errors="replace").read())
         print("loop %d %d %d" % found if found else "no")
+        return 0
+    if argv[:1] == ["--fix-reply"] and len(argv) == 2 and os.path.exists(argv[1]):
+        n = fix_reply(open(argv[1], encoding="utf-8", errors="replace").read())
+        print("fix %d" % n if n else "none")
         return 0
     if len(argv) < 2 or not os.path.exists(argv[0]):
         sys.stderr.write(__doc__ or "")

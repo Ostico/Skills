@@ -266,8 +266,18 @@ bash ~/.claude/skills/local-code-writer/scripts/run_green.sh \
   `~/.local/state/local-code-writer/`), so the run leaves no new file in the project.
 - Run it in the background. Its first lines name `OUT`, the run's folder; take it from the
   `out:` line.
-- aider's own test loop stays off (the runner sets `--no-auto-test`): each retry would be
-  another reasoner turn.
+- aider's own test loop stays off by default (`--no-auto-test`): each retry is another
+  reasoner turn. `--iterate N` (1 to 10) turns it on: aider runs `--test-cmd` after each reply
+  that edits and sends a failure back, at most N more replies, so the model fixes its own code on
+  the GPU instead of Claude in review. Give it a `--test-cmd` that writes nothing in the repo
+  (coverage off), and that runs only tests the `--write` files can turn green: a test that
+  needs another group's code, or that the plan's change breaks (a RED gap, settled in Step 2),
+  sends the fix reply into thinking that never ends. Example: a group's first reply was right,
+  but 2 tests counted stops the new code no longer sends; the fix reply, with the tests
+  read-only, thought about them for 37 minutes. `--fix-timeout S` (default 600, 0 off) stops
+  a fix reply past S seconds, with the finding "fix reply over S s": the files keep the replies
+  before, and the report is written. Trial, not measured yet (owner 2026-11-30): compare
+  Claude's whole-task cost with and without it.
 - A run always goes to its end: never stop, kill or restart it. The runner stops one itself
   when the reply loops (the same block of 50 lines or more three times in a row, each copy
   right after the one before), with the finding "thinking loop". The same code drafted,
