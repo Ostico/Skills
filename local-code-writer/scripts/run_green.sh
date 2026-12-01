@@ -9,7 +9,8 @@
 #                [--language English] [--map-tokens 0] [--timeout 0] [--fix-cmd CMD]
 #                [--test-dir DIR] [--out DIR] [--lang js|php] [--ds4-dir DIR] [--keep-server]
 #                [--backend openai|ollama] [--think true|false|low|medium|high]
-#                [--sampling "temperature=1 top_p=1 top_k=0 min_p=0"]
+#                [--sampling "temperature=1 top_p=1 top_k=0 min_p=0"] [--iterate N]
+#                [--fix-timeout S]
 #
 # aider only. --backend openai: NAME is the model id or alias the server at
 # OPENAI_API_BASE serves (e.g. a -reasoner alias on ds4), as openai/NAME; the window is the
@@ -22,6 +23,18 @@
 # temperature goes to aider's use_temperature, every other key to the request as is. Without
 # it, --backend openai gets Qwen's thinking sampling (temperature 0.6, top_p 0.95, top_k 20,
 # min_p 0) and --backend ollama gets aider's temperature 0: pass the model card's values.
+# --iterate N (default 0, off): aider runs --test-cmd itself after each reply that edits a file
+# and, while it fails, sends the failure back for another reply, at most N more replies (aider's
+# max_reflections, set through aider_entry.py; plain aider keeps its own cap of 3). The model
+# fixes its own code until the tests pass, on the GPU, instead of Claude. Give a --test-cmd that
+# writes nothing inside the repo (coverage off): a file it writes there fails the run like any
+# edit outside --write. The final test run below still runs, and the report says how many replies
+# the run took and whether the cap stopped it.
+# --fix-timeout S (default 600, 0 off; with --iterate only): the most seconds one fix reply may
+# take. A failing test the --write files cannot turn green (it needs another group's code, or the
+# plan's change breaks it) sends the model into a thinking reply that never ends; the loop check
+# misses it, since the text changes all the time. Past S the runner stops aider, with the finding
+# "fix reply over S s"; the files keep the edits of the replies before, and every later step runs.
 # --ds4-dir DIR (OPENAI_API_BASE defaults to http://127.0.0.1:8000/v1): when the server does not
 # answer, start it from that ds4 checkout with scripts/ds4_server.sh, with --ctx equal to
 # --num-ctx, and stop it when the run ends (--keep-server keeps it). A server already answering
@@ -72,7 +85,7 @@ refuse() { echo "$1: not in local-code-writer ($2)" >&2; exit 2; }
 
 BRIEF='' MODEL='' NUM_CTX='' REPO='' LANGUAGE=English EDIT_FORMAT=diff MAP_TOKENS=0 TIMEOUT=0
 TEST_CMD='' TEST_DIR='' OUT='' FIX_CMD='' TEST_LANG='' DS4_DIR='' KEEP_SERVER=no SERVER_STARTED=no
-BACKEND=ollama THINK='' SAMPLING=''
+BACKEND=ollama THINK='' SAMPLING='' ITERATE=0 FIX_TIMEOUT=600
 FINDINGS=()  # problems the review fixes
 NOTES=()     # expected facts of the run, reported apart: no effect on the status
 SCRIPT_DIR=$(cd "$(dirname -- "$0")" && pwd -P)
@@ -105,6 +118,8 @@ while [ $# -gt 0 ]; do
     --backend) BACKEND=$2; shift 2 ;;
     --think) THINK=$2; shift 2 ;;
     --sampling) SAMPLING=$2; shift 2 ;;
+    --iterate) ITERATE=$2; shift 2 ;;
+    --fix-timeout) FIX_TIMEOUT=$2; shift 2 ;;
     --agent | --max-turns) refuse "$1" 'aider only' ;;
     --red-lint-ok) refuse "$1" 'GREEN expects no lint error' ;;
     *) usage ;;
@@ -302,6 +317,13 @@ fi
 # --test-cmd and --fix-cmd run in --test-dir: their first word must resolve there (a path from
 # that folder, or a command on PATH), or the run would end with exit 127 after the model.
 RUN_DIR=${TEST_DIR:-.}
+case $ITERATE in
+  '' | *[!0-9]*) echo "--iterate $ITERATE: a whole number of replies, 0 to 10" >&2; exit 2 ;;
+esac
+[ "$ITERATE" -le 10 ] || { echo "--iterate $ITERATE: at most 10 more replies" >&2; exit 2; }
+case $FIX_TIMEOUT in
+  '' | *[!0-9]*) echo "--fix-timeout $FIX_TIMEOUT: a whole number of seconds, 0 for none" >&2; exit 2 ;;
+esac
 [ -d "$RUN_DIR" ] || { echo "--test-dir $TEST_DIR: no such folder under the repo root" >&2; exit 2; }
 for c in "$TEST_CMD" "$FIX_CMD"; do
   [ -n "$c" ] || continue
@@ -469,6 +491,20 @@ if [ -n "$aider_bin" ]; then
     AGENT_CMD=("${aider_py[@]}" "$SCRIPT_DIR/aider_entry.py") AIDER_ENTRY='aider_entry.py (file mentions declined)'
   fi
 fi
+# --iterate: aider's own test loop, with --test-cmd run from --test-dir (aider runs it from the
+# repo root). The cap goes to aider_entry.py through LCW_MAX_REFLECTIONS.
+if [ "$ITERATE" -gt 0 ]; then
+  loop_args=()
+  for a in "${args[@]}"; do
+    if [ "$a" = --no-auto-test ]; then
+      loop_args+=(--auto-test --test-cmd "cd $(printf %q "$PWD/$RUN_DIR") && $TEST_CMD")
+    else
+      loop_args+=("$a")
+    fi
+  done
+  args=("${loop_args[@]}")
+  export LCW_MAX_REFLECTIONS=$ITERATE
+fi
 AGENT_CMD+=("${args[@]}")
 
 had_cache=$([ -e .aider.tags.cache.v4 ] && echo yes || echo no)
@@ -482,7 +518,7 @@ PYTHONUNBUFFERED=1 OLLAMA_API_BASE=${OLLAMA_API_BASE:-http://127.0.0.1:11434} \
   perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$TIMEOUT" "${AGENT_CMD[@]}" > "$OUT/run.log" 2>&1 &
 aider_pid=$!
 stop_agent() { kill -TERM "$aider_pid" 2> /dev/null; sleep 3; kill -KILL "$aider_pid" 2> /dev/null; }
-boundary='' LOOP='' tick=0
+boundary='' LOOP='' FIX_STOP='' fix_n=0 fix_start=0 tick=0
 while kill -0 "$aider_pid" 2> /dev/null; do
   sleep 2
   boundary=$(outside_changes | sort -u)
@@ -494,6 +530,17 @@ while kill -0 "$aider_pid" 2> /dev/null; do
     LOOP=$(python3 "$SCRIPT_DIR/apply_blocks.py" --loop "$OUT/run.log" 2> /dev/null)
     if [ "${LOOP%% *}" = loop ]; then stop_agent; break; fi
     LOOP=''
+    # --iterate: one fix reply that runs past --fix-timeout (see the header).
+    if [ "$ITERATE" -gt 0 ] && [ "$FIX_TIMEOUT" -gt 0 ]; then
+      fix=$(python3 "$SCRIPT_DIR/apply_blocks.py" --fix-reply "$OUT/run.log" 2> /dev/null)
+      if [ "${fix%% *}" = fix ]; then
+        if [ "${fix#fix }" != "$fix_n" ]; then
+          fix_n=${fix#fix } fix_start=$(date +%s)
+        elif [ $(($(date +%s) - fix_start)) -gt "$FIX_TIMEOUT" ]; then
+          FIX_STOP="$fix_n $(($(date +%s) - fix_start))"; stop_agent; break
+        fi
+      fi
+    fi
   fi
 done
 wait "$aider_pid"
@@ -686,7 +733,8 @@ if [ ${#WRITE[@]} -gt 1 ] && [ -s "$OUT/code.diff" ]; then
 fi
 [ "$rc" = 142 ] && FINDINGS+=("aider stopped by --timeout after ${TIMEOUT}s")
 [ -n "$LOOP" ] && { read -r _ n k l <<< "$LOOP"; FINDINGS+=("thinking loop: a block of $n lines repeated $k times from line $l of run.log; aider stopped after ${secs}s"); }
-[ -z "$LOOP" ] && [ "$rc" != 0 ] && [ "$rc" != 142 ] && FINDINGS+=("aider exited $rc (run.log)")
+[ -n "$FIX_STOP" ] && { read -r n t <<< "$FIX_STOP"; FINDINGS+=("fix reply over ${FIX_TIMEOUT} s: the reply to failing test run $n ran ${t}s and was stopped; the tests it could not turn green are in run.log, before that reply. Does --test-cmd hold a test the --write files cannot turn green?"); }
+[ -z "$LOOP$FIX_STOP" ] && [ "$rc" != 0 ] && [ "$rc" != 142 ] && FINDINGS+=("aider exited $rc (run.log)")
 [ -s "$OUT/guard.txt" ] && FINDINGS+=("the guard undid $violations edit(s) outside --write (guard.txt, violations/)")
 [ -s "$OUT/parse-errors.txt" ] && FINDINGS+=("a file does not parse (parse-errors.txt)")
 [ -s "$OUT/invisible-chars.txt" ] && FINDINGS+=("$(nlines "$OUT/invisible-chars.txt") added line(s) with an invisible character written as it is: write it as an escape (invisible-chars.txt)")
@@ -749,6 +797,7 @@ fi
   echo "- agent: aider, through $AIDER_ENTRY"
   echo "- model: $MODEL_LINE, edit format $EDIT_FORMAT, repo map tokens $MAP_TOKENS"
   echo "- aider exit: $rc, time: ${secs}s (timeout ${TIMEOUT}s); tokens: ${tokens:-none reported}"
+  [ "$ITERATE" -gt 0 ] && echo "- iterate: up to $ITERATE fix replies after the first, each up to $([ "$FIX_TIMEOUT" -gt 0 ] && echo "${FIX_TIMEOUT}s" || echo 'any time'); cap reached: $(grep -q 'reflections allowed, stopping' "$OUT/run.log" && echo yes || echo no)"
   [ -n "$fix_rc" ] && echo "- fix command exit: $fix_rc (output in fix-output.txt)"
   echo "- language: $LANG_LABEL"
   echo "- test command exit: $test_rc (output in test-output.txt)"
