@@ -2,12 +2,13 @@
 # Wait for a run's turn on the GPU: runs of local-test-writer and local-code-writer queue for it
 # and start on their own, with no one to ask.
 #
-# Usage: gpu_turn.sh take --for ds4|ollama [--api-base URL] --pid PID [--stage FILE] [--poll SECONDS]
+# Usage: gpu_turn.sh take --for mlx|ds4|ollama [--api-base URL] --pid PID [--stage FILE] [--poll SECONDS]
 #        gpu_turn.sh release --pid PID
 #        gpu_turn.sh status
 #        gpu_turn.sh pids
 #
-# The GPU fits one large model: a ds4 server (about 48 GiB) or an Ollama model of 2 GB or more.
+# The GPU fits one large model: an Ollama model of 2 GB or more (about 35 to 38 GiB with
+# qwen4-35B-A3B), an mlx_vlm server or a ds4 server (about 48 GiB).
 # take: queue the run, wait for its turn, wait until the GPU is free, and exit 0.
 #   Queue: one ticket per run in $QUEUE, named by its arrival time and PID (the runner's pid).
 #   The oldest ticket whose runner still lives has the turn. It stays until release, so the run
@@ -17,16 +18,20 @@
 #   At its turn the run waits while:
 #   - a ds4-server runs and its port does not answer (it is starting, busy or stuck);
 #   - a client holds a connection to the ds4 port (a request is running);
-#   - with --for ds4: Ollama holds a model of 2 GB or more. Ollama unloads a model by itself
+#   - an mlx_vlm.server for the mlx port runs and the port does not answer, is still loading its model, or a
+#     client holds a connection to it;
+#   - with --for mlx or ds4: Ollama holds a model of 2 GB or more. Ollama unloads a model by itself
 #     after its keep-alive (5 minutes by default). Ollama's open connections tell nothing: a
 #     client such as an embedding daemon keeps them open while idle. An Ollama that does not
 #     answer counts as holding nothing.
 #   With --for ollama, Ollama itself queues the requests and swaps an idle model out.
-#   --api-base: the ds4 server's URL (OPENAI_API_BASE); its port is the ds4 port (8000 when it
-#   names none). A host other than 127.0.0.1 or localhost has its own GPU: take prints a note
+#   --api-base: the server's URL (OPENAI_API_BASE); its port is the ds4 port with --for ds4 (8000
+#   when it names none), the mlx port with --for mlx (8080 when it names none). A host other than 127.0.0.1 or localhost has its own GPU: take prints a note
 #   and exits 0 at once, with no ticket.
 #   The GPU is free when two checks, POLL seconds apart (default 10), find none of these. Then,
-#   with --for ollama, it stops an idle ds4-server (ds4_server.sh down): ds4 never unloads.
+#   it stops an idle server of the other kind, which never unloads by itself: an idle ds4-server
+#   (ds4_server.sh down) with --for mlx or ollama, an idle mlx_vlm.server (mlx_server.sh down)
+#   with --for ds4 or ollama.
 #   Each new reason to wait goes to stderr and, with --stage, into FILE.
 # release: drop PID's ticket (the runner's EXIT trap does it).
 # status: the queue (live tickets only) and what holds the GPU now. Exit 0 free, 1 busy; it
@@ -35,21 +40,21 @@
 #   nothing.
 # Exit: 0 turn taken (take) or done; 1 the runner is gone or the ticket cannot be written;
 #   2 bad arguments.
-# Environment: DS4_PORT (default 8000), OLLAMA_HOST (default 127.0.0.1:11434),
+# Environment: DS4_PORT (default 8000), MLX_PORT (default 8080), OLLAMA_HOST (default 127.0.0.1:11434),
 # LMW_GPU_QUEUE (default ~/.local/state/local-writer-gpu; one folder for both skills),
 # LMW_GPU_POLL (the default of --poll).
 set -uo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname -- "$0")" && pwd -P)
 QUEUE=${LMW_GPU_QUEUE:-${XDG_STATE_HOME:-$HOME/.local/state}/local-writer-gpu}
-DS4_PORT=${DS4_PORT:-8000}
+DS4_PORT=${DS4_PORT:-8000} MLX_PORT=${MLX_PORT:-8080}
 OLLAMA=${OLLAMA_HOST:-127.0.0.1:11434}
 case $OLLAMA in *://*) ;; *) OLLAMA=http://$OLLAMA ;; esac
 
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" >&2; exit 2; }
 
 cmd=${1:-}; [ -n "$cmd" ] || usage; shift
-FOR='' PID='' STAGE='' POLL=${LMW_GPU_POLL:-10} API_BASE='' HOST=''
+FOR='' PID='' STAGE='' POLL=${LMW_GPU_POLL:-10} API_BASE='' HOST='' API_PORT=''
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage
   case $1 in
@@ -59,15 +64,24 @@ while [ $# -gt 0 ]; do
     --poll) POLL=$2 ;;
     --api-base)
       API_BASE=$2 HOST=${2#*://}; HOST=${HOST%%/*}
-      port=${HOST#*:}; [ "$port" != "$HOST" ] && DS4_PORT=$port || DS4_PORT=8000
+      port=${HOST#*:}; [ "$port" != "$HOST" ] && API_PORT=$port || API_PORT=default
       HOST=${HOST%%:*} ;;
     *) usage ;;
   esac
   shift 2
 done
+# --api-base names the port of the server --for picks (it may come before --for).
+case $API_PORT:$FOR in
+  '':*) ;;
+  default:mlx) MLX_PORT=8080 ;;
+  default:*) DS4_PORT=8000 ;;
+  *:mlx) MLX_PORT=$API_PORT ;;
+  *) DS4_PORT=$API_PORT ;;
+esac
 case $POLL in '' | *[!0-9]*) echo "--poll: a whole number of seconds, not '$POLL'" >&2; exit 2 ;; esac
 case $PID in *[!0-9]*) echo "--pid: a process id, not '$PID'" >&2; exit 2 ;; esac
 case $DS4_PORT in '' | *[!0-9]*) echo "DS4_PORT: a port number, not '$DS4_PORT'" >&2; exit 2 ;; esac
+case $MLX_PORT in '' | *[!0-9]*) echo "MLX_PORT: a port number, not '$MLX_PORT'" >&2; exit 2 ;; esac
 
 # A ticket holds its runner's start time: a pid number can be reused by another process. ps
 # prints that time in the caller's language and time zone, so every caller reads it in the same
@@ -93,6 +107,14 @@ write_ticket() {
     { rm -f "$tmp"; echo "gpu_turn.sh: cannot write the ticket $1" >&2; exit 1; }
 }
 
+# Pids of the mlx_vlm.server processes for MLX_PORT: started with --port MLX_PORT, or with no
+# --port when MLX_PORT is 8080, the server's default (as in mlx_server.sh).
+mlx_pids() {
+  ps -axo pid=,command= 2> /dev/null | awk -v port="$MLX_PORT" '/mlx_vlm[.]server/ {
+    p = ""
+    for (i = 2; i <= NF; i++) { if ($i == "--port") p = $(i + 1); else if ($i ~ /^--port=/) p = substr($i, 8) }
+    if (p == port || (p == "" && port == 8080)) print $1 }'
+}
 # Why the GPU is not free now, one reason per line; nothing when it is free.
 ds4_answers() { curl -sf -m 5 "http://127.0.0.1:$DS4_PORT/v1/models" > /dev/null; }
 busy() {
@@ -105,6 +127,22 @@ busy() {
       clients=$(lsof -nP -iTCP@127.0.0.1:"$DS4_PORT" -sTCP:ESTABLISHED 2> /dev/null |
         awk 'NR > 1 && $1 !~ /^ds4/ { print $1 " (pid " $2 ")" }' | sort -u | tr '\n' ' ')
       [ -z "$clients" ] || echo "ds4 is answering a request of ${clients% }"
+    fi
+  fi
+  local mlx_pids
+  mlx_pids=$(mlx_pids | tr '\n' ' ')
+  if [ -n "$mlx_pids" ]; then
+    local h
+    if ! h=$(curl -sf -m 5 "http://127.0.0.1:$MLX_PORT/health" 2> /dev/null); then
+      echo "mlx_vlm.server runs and port $MLX_PORT does not answer (starting, busy or stuck)"
+    elif python3 -I -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]).get("preload_in_progress") else 1)' "$h" 2> /dev/null; then
+      echo "mlx_vlm.server is loading its model"
+    else
+      # Connections to the local mlx port only; the server's own end of each is left out.
+      local clients
+      clients=$(lsof -nP -iTCP@127.0.0.1:"$MLX_PORT" -sTCP:ESTABLISHED 2> /dev/null |
+        awk -v own=" $mlx_pids" 'NR > 1 && index(own, " " $2 " ") == 0 { print $1 " (pid " $2 ")" }' | sort -u | tr '\n' ' ')
+      [ -z "$clients" ] || echo "mlx_vlm.server is answering a request of ${clients% }"
     fi
   fi
   if [ "$FOR" != ollama ]; then
@@ -126,7 +164,7 @@ say_stage() { [ -z "$STAGE" ] || { printf '%s\n' "$1" > "$STAGE"; } 2> /dev/null
 
 case $cmd in
   take)
-    case $FOR in ds4 | ollama) ;; *) echo "take: --for ds4 or --for ollama" >&2; exit 2 ;; esac
+    case $FOR in mlx | ds4 | ollama) ;; *) echo "take: --for mlx, ds4 or ollama" >&2; exit 2 ;; esac
     if [ -n "$API_BASE" ]; then
       case $HOST in
         127.0.0.1 | localhost) ;;
@@ -173,10 +211,15 @@ case $cmd in
       fi
       sleep "$POLL"
     done
-    if [ "$FOR" = ollama ] && pgrep -x ds4-server > /dev/null; then
-      echo "ds4-server is idle: stopping it, Ollama needs the memory" >&2
+    if [ "$FOR" != ds4 ] && pgrep -x ds4-server > /dev/null; then
+      echo "ds4-server is idle: stopping it, $FOR needs the memory" >&2
       say_stage "stopping the idle ds4-server"
       bash "$SCRIPT_DIR/ds4_server.sh" down >&2 || exit 1
+    fi
+    if [ "$FOR" != mlx ] && [ -n "$(mlx_pids)" ]; then
+      echo "mlx_vlm.server is idle: stopping it, $FOR needs the memory" >&2
+      say_stage "stopping the idle mlx_vlm.server"
+      MLX_PORT=$MLX_PORT bash "$SCRIPT_DIR/mlx_server.sh" down >&2 || exit 1
     fi
     say_stage "GPU turn taken"
     echo "GPU turn taken (pid $PID)" >&2

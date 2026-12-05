@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Run aider (or pi) with a local model (Ollama, or an OpenAI-compatible local server such as ds4)
+# Run aider (or pi) with a local model (mlx_vlm, Ollama, or an OpenAI-compatible local server such as ds4)
 # to write tests, inside a guard that undoes anything it touched outside the files it was given.
 #
 # Usage:
-#   run_aider_tests.sh --brief FILE --model NAME --num-ctx N --write PATH [--write PATH ...]
+#   run_aider_tests.sh --brief FILE [--model NAME] [--num-ctx N] --write PATH [--write PATH ...]
 #                      [--read PATH ...] [--repo DIR] [--edit-format diff|whole]
-#                      [--language English] [--map-tokens 0] [--timeout 0] [--think false|low|medium]
+#                      [--language English] [--map-tokens 0] [--timeout 0] [--think true|false|low|medium|high]
 #                      [--fix-cmd CMD] [--test-cmd CMD] [--test-dir DIR] [--out DIR] [--lang js|php|none]
-#                      [--backend ollama|openai] [--ds4-dir DIR] [--keep-server]
+#                      [--backend mlx|ollama|openai] [--ds4-dir DIR] [--keep-server]
 #                      [--agent aider|pi] [--max-turns 40] [--red-lint-ok RULE,RULE]
 #                      [--sampling "temperature=1 top_p=1 top_k=0 min_p=0"]
 #
@@ -17,9 +17,18 @@
 # aider's only. For tests aider measured as good or better (references/lessons.md); pi is
 # there for briefs that change code.
 # PATHs are relative to the repo root (./ and an absolute path inside the repo are accepted and
-# made relative; a path outside the repo stops the run, exit 2). --backend ollama (the default): NAME is the Ollama model
-# (e.g. qwen3.8-27b-nothink-120k); the script talks to it as ollama_chat/NAME with num_ctx
-# pinned, so Ollama never reloads it with a different window; --think is sent to Ollama as is
+# made relative; a path outside the repo stops the run, exit 2). The default is --backend ollama
+# with qwen4-35b-a3b-abl-ud:q4_k_xl (window 262144, thinking on, qwen4's sampling, whole edit
+# format; see --backend ollama). --backend mlx: NAME is the folder of an MLX model (default
+# $MLX_MODEL; there is no default model), served by mlx_vlm.server on 127.0.0.1:$MLX_PORT (default 8080) with --max-tokens 262144 and
+# --enable-thinking (scripts/mlx_server.sh). When the server does not answer, the run starts it
+# once it has its GPU turn and stops it when it ends (--keep-server keeps it); a server already
+# answering with that model is used and left running, one holding another model stops the run
+# (exit 2). Thinking is the server's, so --think is refused; sampling defaults to temperature 1.0,
+# top_p 0.95, top_k 20, min_p 0 (--sampling replaces it); --num-ctx defaults to 262144.
+# --backend ollama: NAME is the Ollama model
+# (default qwen4-35b-a3b-abl-ud:q4_k_xl, with --num-ctx 262144 and, with aider, --think true);
+# the script talks to it as ollama_chat/NAME with num_ctx pinned, so Ollama never reloads it with a different window; --think is sent to Ollama as is
 # (aider's --reasoning-effort reaches Ollama only as true/false). --backend openai: NAME is the
 # model id or alias the server at OPENAI_API_BASE serves (e.g. qwen3.8-flash-next-nothink on
 # ds4), as openai/NAME; the window is the server's own (--num-ctx must equal it; checked when the
@@ -70,7 +79,7 @@ set -euo pipefail
 {
 usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" >&2; exit 2; }
 
-BRIEF='' MODEL='' NUM_CTX='' REPO='' LANGUAGE=English EDIT_FORMAT=diff MAP_TOKENS=0 TIMEOUT=0
+BRIEF='' MODEL='' NUM_CTX='' REPO='' LANGUAGE=English EDIT_FORMAT='' MAP_TOKENS=0 TIMEOUT=0
 TEST_CMD='' TEST_DIR='' OUT='' THINK='' FIX_CMD='' TEST_LANG='' BACKEND=ollama
 DS4_DIR='' KEEP_SERVER=no SERVER_STARTED=no AGENT=aider MAX_TURNS=40 RED_LINT_OK='' SAMPLING=''
 FINDINGS=()  # problems the review fixes: review_stats.py counts them
@@ -110,6 +119,22 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
+# The default model: qwen4-35B-A3B on Ollama (an abliterated build of Unsloth's dynamic
+# UD-Q4_K_XL GGUF), with its 262144-token window and thinking on. --backend mlx has no default
+# model (pass the folder, or set MLX_MODEL); its window defaults to the server's 262144.
+if [ "$BACKEND" = ollama ] && [ -z "$MODEL" ]; then
+  MODEL=qwen4-35b-a3b-abl-ud:q4_k_xl NUM_CTX=${NUM_CTX:-262144}
+  # pi refuses --think (its model thinks or not by itself), so only aider gets thinking on.
+  [ "$AGENT" != aider ] || THINK=${THINK:-true}
+elif [ "$BACKEND" = mlx ]; then
+  MODEL=${MODEL:-${MLX_MODEL:-}} NUM_CTX=${NUM_CTX:-262144}
+  [ -n "$MODEL" ] || { echo "--backend mlx has no default model: pass --model DIR or set MLX_MODEL" >&2; exit 2; }
+fi
+# qwen4 writes a new file whole even when asked for SEARCH/REPLACE blocks, and aider then applies
+# nothing (measured 2026-12): a qwen4 model gets the whole edit format unless --edit-format says.
+if [ -z "$EDIT_FORMAT" ]; then
+  case $MODEL in *qwen4*) EDIT_FORMAT=whole ;; *) EDIT_FORMAT=diff ;; esac
+fi
 [ -n "$BRIEF" ] && [ -n "$MODEL" ] && [ -n "$NUM_CTX" ] && [ ${#WRITE[@]} -gt 0 ] || usage
 # Numbers: checked here, so a typo exits 2 instead of failing later as a runner error.
 is_count() { case $2 in '' | *[!0-9]*) echo "$1: a whole number, not '$2'" >&2; exit 2 ;; esac; }
@@ -119,7 +144,8 @@ is_count --max-turns "$MAX_TURNS"
 # alone sends temperature 0, and a thinking model decoded greedily can repeat one passage until
 # the reply-loop check stops it). temperature goes to aider's use_temperature, every other key
 # to the request as is (Ollama reads top_k, min_p, repeat_penalty from it). It replaces the
-# default the script picks for a ds4 reasoner alias. aider only.
+# default the script picks for a qwen4 model on Ollama, for --backend mlx and for a ds4 reasoner alias.
+# aider only.
 SAMPLING_TEMP='' SAMPLING_EXTRA=()
 for kv in $SAMPLING; do
   v=${kv#*=}; v=${v#-}  # a number, negative too (presence_penalty=-0.5)
@@ -137,6 +163,18 @@ NUM_CTX=$((10#$NUM_CTX)) TIMEOUT=$((10#$TIMEOUT)) MAX_TURNS=$((10#$MAX_TURNS))
 [ "$NUM_CTX" -gt 0 ] || { echo "--num-ctx: above 0" >&2; exit 2; }
 case $BACKEND in
   ollama) PROVIDER=ollama_chat ;;
+  mlx)
+    PROVIDER=openai
+    [ -z "$THINK" ] || { echo "--think does nothing with --backend mlx: mlx_server.sh starts the server with thinking on" >&2; exit 2; }
+    [ -z "$DS4_DIR" ] || { echo "--ds4-dir needs --backend openai" >&2; exit 2; }
+    # The server names the model by its folder, as given at start: one spelling, absolute.
+    case $MODEL in "~/"*) MODEL=$HOME/${MODEL#"~/"} ;; esac
+    [ -f "$MODEL/config.json" ] || { echo "--model $MODEL: not an MLX model folder (no config.json)" >&2; exit 2; }
+    MODEL=$(cd "$MODEL" && pwd)
+    MLX_PORT=${MLX_PORT:-8080}
+    case $MLX_PORT in '' | *[!0-9]*) echo "MLX_PORT: a port number, not '$MLX_PORT'" >&2; exit 2 ;; esac
+    export MLX_PORT OPENAI_API_BASE=http://127.0.0.1:$MLX_PORT/v1
+    export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
   openai)
     PROVIDER=openai
     if [ -n "$THINK" ]; then
@@ -147,12 +185,13 @@ case $BACKEND in
     [ -n "$DS4_DIR" ] && export OPENAI_API_BASE=${OPENAI_API_BASE:-http://127.0.0.1:8000/v1}
     [ -n "${OPENAI_API_BASE:-}" ] || { echo "--backend openai needs OPENAI_API_BASE (e.g. http://127.0.0.1:8000/v1)" >&2; exit 2; }
     export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
-  *) echo "--backend: ollama or openai, not $BACKEND" >&2; exit 2 ;;
+  *) echo "--backend: mlx, ollama or openai, not $BACKEND" >&2; exit 2 ;;
 esac
 [ -z "$DS4_DIR" ] || [ "$BACKEND" = openai ] || { echo "--ds4-dir needs --backend openai" >&2; exit 2; }
 case $AGENT in
   aider) ;;
   pi)
+    [ "$BACKEND" != mlx ] || { echo "--agent pi with --backend mlx: not supported (pi sends no sampling, and the server's own is untested); use aider or another backend" >&2; exit 2; }
     command -v pi > /dev/null || { echo "--agent pi: no pi on PATH (npm install -g --ignore-scripts @earendil-works/pi-coding-agent)" >&2; exit 2; }
     [ -z "$THINK" ] || { echo "--think works with --agent aider only: with pi, pick a model or alias that thinks or not" >&2; exit 2; }
     [ "$MAX_TURNS" -gt 0 ] || { echo "--max-turns: above 0" >&2; exit 2; } ;;
@@ -279,7 +318,11 @@ on_exit() {
   esac
   printf "%s\tend\t%s\texit %s\t\t%s\n" "$(date "+%F %T")" $$ "$ec" "$OUT" >> "$STATE/runs.tsv"
   if [ "$SERVER_STARTED" = yes ] && [ "$KEEP_SERVER" = no ]; then
-    LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2 || true
+    if [ "$BACKEND" = mlx ]; then
+      LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/mlx_server.sh" down --only-started >&2 || true
+    else
+      LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2 || true
+    fi
   fi
   # The GPU goes to the next run in the queue only now, with the server stopped.
   bash "$SCRIPT_DIR/gpu_turn.sh" release --pid $$
@@ -352,8 +395,11 @@ done
 # wrong argument stops the run before the wait.
 ds4_port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "${OPENAI_API_BASE:-}")
 ds4_port=${ds4_port:-8000}
+# OPENAI_API_BASE names the ds4 port only with --backend openai (with mlx it is the mlx port).
+[ "$BACKEND" = openai ] || ds4_port=${DS4_PORT:-8000}
 gpu=(--for ds4 --api-base "${OPENAI_API_BASE:-}")
 [ "$BACKEND" = ollama ] && gpu=(--for ollama)
+[ "$BACKEND" = mlx ] && gpu=(--for mlx --api-base "$OPENAI_API_BASE")
 stage 'waiting for the GPU'
 DS4_PORT=$ds4_port bash "$SCRIPT_DIR/gpu_turn.sh" take "${gpu[@]}" --pid $$ --stage "$OUT/stage" >&2 ||
   { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
@@ -363,6 +409,21 @@ if [ -n "$DS4_DIR" ] && ! curl -sf -m 5 "$OPENAI_API_BASE/models" > /dev/null; t
   SERVER_STARTED=yes
   DS4_PORT=$ds4_port DS4_CTX=$NUM_CTX LTW_STATE_DIR=$STATE \
     bash "$SCRIPT_DIR/ds4_server.sh" up --dir "$DS4_DIR" >&2 || { echo "ds4 did not start (see above)" >&2; exit 2; }
+fi
+
+# --backend mlx: start the server when it does not answer (it is stopped by the EXIT trap above).
+# It must hold MODEL: a request naming a model it does not hold makes it unload its own.
+if [ "$BACKEND" = mlx ]; then
+  # The server counts as this run's (the EXIT trap stops it) only when `up` says it started
+  # one: a server that answered slowly may be another run's, kept with --keep-server.
+  stage 'starting or checking mlx_vlm.server'
+  up_rc=0
+  LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/mlx_server.sh" up --model "$MODEL" 2>&1 | tee "$OUT/mlx-up.txt" >&2 || up_rc=$?
+  if grep -q '^started pid ' "$OUT/mlx-up.txt"; then SERVER_STARTED=yes; fi
+  [ "$up_rc" = 0 ] || { echo "mlx_vlm.server did not start or holds another model (see above)" >&2; exit 2; }
+  [ "$(bash "$SCRIPT_DIR/mlx_server.sh" model)" = "$MODEL" ] ||
+    { echo "mlx_vlm.server at $OPENAI_API_BASE does not hold $MODEL" >&2; exit 2; }
+  echo "mlx log: $(bash "$SCRIPT_DIR/mlx_server.sh" log)" >&2
 fi
 
 if [ "$BACKEND" = openai ]; then
@@ -428,6 +489,9 @@ done
   [ "$BACKEND" = ollama ] && [ -n "$THINK" ] && extra+=("think: $THINK")
   if [ -n "$SAMPLING" ]; then
     extra+=(${SAMPLING_EXTRA[@]+"${SAMPLING_EXTRA[@]}"})
+  elif [ "$BACKEND" = mlx ] || { [ "$BACKEND" = ollama ] && [[ $MODEL == *qwen4* ]]; }; then
+    # qwen4's card (and the mlx default): temperature 1.0 with thinking.
+    temp=1.0 extra+=("top_p: 0.95" "top_k: 20" "min_p: 0")
   elif [ "$BACKEND" = openai ]; then case $MODEL in *reasoner*)
     temp=0.6 extra+=("top_p: 0.95" "top_k: 20" "min_p: 0") ;;
   esac; fi
@@ -438,12 +502,16 @@ done
   fi
 } > "$OUT/model-settings.yml"
 cat > "$OUT/model-metadata.json" <<EOF
-{"$PROVIDER/$MODEL": {"max_input_tokens": $NUM_CTX, "max_output_tokens": 16384,
+{"$PROVIDER/$MODEL": {"max_input_tokens": $NUM_CTX, "max_output_tokens": $([ "$BACKEND" = mlx ] && echo "${MLX_MAX_TOKENS:-262144}" || echo 16384),
   "input_cost_per_token": 0, "output_cost_per_token": 0,
   "litellm_provider": "$PROVIDER", "mode": "chat"}}
 EOF
 if [ "$BACKEND" = ollama ]; then
   MODEL_LINE="$MODEL on Ollama (num_ctx $NUM_CTX, think ${THINK:-model default})"
+  [ -n "$SAMPLING" ] || [[ $MODEL != *qwen4* ]] || MODEL_LINE="$MODEL_LINE; sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0"
+elif [ "$BACKEND" = mlx ]; then
+  MODEL_LINE="$(basename "$MODEL") on mlx_vlm.server at $OPENAI_API_BASE (window $NUM_CTX, thinking on, replies up to ${MLX_MAX_TOKENS:-262144} tokens)"
+  [ -n "$SAMPLING" ] || MODEL_LINE="$MODEL_LINE; sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0"
 else
   MODEL_LINE="$MODEL on $OPENAI_API_BASE (window $NUM_CTX, the server's; thinking by the alias)"
   [ -n "$SAMPLING" ] || case $MODEL in *reasoner*) MODEL_LINE="$MODEL_LINE; sampling: temperature 0.6, top_p 0.95, top_k 20, min_p 0" ;; esac
