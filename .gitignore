@@ -2,6 +2,7 @@
 !.git*
 # Named again for Claude Code's Bash diff view, which lists files under .omc otherwise.
 .omc/
+italian-chat/
 __pycache__/
 # Run logs of local-test-writer and local-code-writer: they name the projects the runs were
 # measured on, so they stay local.
