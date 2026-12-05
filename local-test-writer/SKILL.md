@@ -1,6 +1,6 @@
 ---
 name: local-test-writer
-description: Hand the failing tests of a planned task to a local model (qwen4-35B-A3B on Ollama by default, or mlx_vlm, or an OpenAI-compatible local server such as ds4, driven by aider or pi): run the model inside a guard that undoes any edit outside the test files and flags placeholder tests, then review the result before any code is written. Use at the RED step of a planned task, when asked to let a local or free model write tests, to offload test writing from Claude to Ollama, mlx_vlm or ds4, or to measure whether a local model can be trusted with tests. Not for writing production code with a local model, and not for running the project's existing suite.
+description: "Hand the failing tests of a planned task to a local model (qwen4-35B-A3B on Ollama by default, or mlx_vlm, or an OpenAI-compatible local server such as ds4, driven by aider or pi): run the model inside a guard that undoes any edit outside the test files and flags placeholder tests, then review the result before any code is written. Use at the RED step of a planned task, when asked to let a local or free model write tests, to offload test writing from Claude to Ollama, mlx_vlm or ds4, or to measure whether a local model can be trusted with tests. Not for writing production code with a local model, and not for running the project's existing suite."
 ---
 
 # Local test writer
