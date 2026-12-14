@@ -1,2 +1,8 @@
 .*
 !.git*
+__pycache__/
+# local-review: project configs and eval cases name the projects they are measured on.
+local-review/projects/*.toml
+!local-review/projects/example.toml
+local-review/eval/*.local.toml
+local-review/eval/results/
