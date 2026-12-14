@@ -54,9 +54,8 @@ configs, eval cases and run logs (`references/findings.local.md`) are git-ignore
    --setting-sources "" --strict-mcp-config --json-schema <schema> --append-system-prompt <stage>`.
    `--bare` is not used: it accepts only `ANTHROPIC_API_KEY`, and fails with "Not logged in" on an
    OAuth login. The structured reply is `structured_output`; the cost is `total_cost_usd`.
-   Investigators get `--tools Read,Grep,Glob,Bash,Write,Edit`, `--permission-mode dontAsk` and an
-   allow list (git log/show/blame/diff, ast-grep, the test commands, Write and Edit), with
-   `--add-dir $RUN/base`.
+   Investigators get `--tools Read,Grep,Glob,Bash,Write`, `--permission-mode dontAsk` and an
+   allow list scoped by path, with `--add-dir $RUN/base` (decision 13).
 8. **Report.** S7 renders every section from the stage files with a template (T0). T1 writes only
    the summary paragraph; when T1 is off or fails, the summary is a T0 count. The model never
    rewrites a finding.
@@ -77,6 +76,20 @@ configs, eval cases and run logs (`references/findings.local.md`) are git-ignore
     does the rest. The local model stays as `--t1 auto`.
 12. **Budget.** `--opus-budget-usd` (default 15) caps the whole run, all models together. Each Opus call gets the rest of
     the budget as `--max-budget-usd`; when it is spent, the remaining tasks are listed as not run.
+    Parallel calls reserve their cap before they start, so together they never pass the budget.
+13. **Permissions (changed after the code review).** A probe on 2026-12-14 showed that under
+    `--permission-mode dontAsk` a bare `Read` or `Write` allow rule lets the model read or write any
+    file on disk, outside the working folder too. The rules are now scoped: `Read(//<head>/**)` and
+    `Read(//<base>/**)` (Grep and Glob follow them), `Edit(//<head>/<test dir>/**)` for each test
+    folder that exists (Edit rules govern the Write tool), and `Bash(<test_one prefix>:*)`, the
+    command words of `test_one` before its first flag. There is no git and no ast-grep for the
+    Claude investigators: their flags (`--output`, `--no-index`, `--update-all`) can write or read
+    anywhere; the diff and the commits are in the prompt. When `test_one` starts with a bare
+    interpreter (`php`, `python`), no Bash rule is given and the report lists it. The T1 tools
+    refuse the same git flags, absolute and `..` paths, and `write_test` outside a test folder.
+14. **Evidence is read from the commits.** The evidence check reads each cited file with
+    `git show <sha>:<file>`, not from the worktree, so a file an investigator wrote or changed during
+    the review cannot back its own finding. A quote must hold at least 8 characters and a word.
 
 ## Build order (from design.md) and state
 
