@@ -8,12 +8,25 @@
 #                --test-cmd CMD [--read PATH ...] [--repo DIR] [--edit-format diff|whole]
 #                [--language English] [--map-tokens 0] [--timeout 0] [--fix-cmd CMD]
 #                [--test-dir DIR] [--out DIR] [--lang js|php] [--ds4-dir DIR] [--keep-server]
-#                [--backend mlx|openai|ollama] [--think true|false|low|medium|high]
+#                [--backend splash|ollama|mlx|openai] [--think true|false|low|medium|high]
 #                [--sampling "temperature=1 top_p=1 top_k=0 min_p=0"] [--iterate N]
 #                [--fix-timeout S]
 #
-# aider only. The default is --backend ollama with qwen4-35b-a3b-abl-ud:q4_k_xl (window 262144,
-# thinking on, qwen4's sampling, whole edit format; see --backend ollama).
+# aider only. With no --backend, the backend is splash when --model is not given or names a
+# .gguf file, ollama otherwise (a folder holding a GGUF needs --backend splash). The default is --backend splash with the qwen4-35B-A3B
+# abliterated UD-Q4_K_XL GGUF (window 262144, thinking on, qwen4's sampling, whole edit format;
+# see --backend splash).
+# --backend splash: NAME is the GGUF file (the first shard of a split one; default
+# $SPLASH_MODEL_DIR, else the one in ~/models/gguf that scripts/splash_server.sh names), served
+# by `splash serve` on 127.0.0.1:$SPLASH_PORT (default 8001) with its DFlash2 draft model
+# ($SPLASH_DRAFT; the replies are the model's, decoded about twice as fast as on Ollama) and a
+# window of --num-ctx (default 262144). The run talks to it as openai/local/<name>. When the
+# server does not answer, the run starts it once it has its GPU turn and stops it when it ends
+# (--keep-server keeps it); a server already answering with that model is used and left
+# running (its window must equal --num-ctx), one serving another model stops the run (exit 2).
+# Thinking is the model's, so --think is refused. Missing model or draft files stop the run
+# before the GPU wait (exit 2), with the commands that fetch them. Ollama serves the same GGUF
+# with --backend ollama --model qwen4-35b-a3b-abl-ud:q4_k_xl, at about half the speed.
 # --backend mlx: NAME is the folder of an MLX model (default $MLX_MODEL; there is no default
 # model), served by mlx_vlm.server on
 # 127.0.0.1:$MLX_PORT (default 8080) with --max-tokens 262144 and --enable-thinking
@@ -31,8 +44,9 @@
 # aider alone sends temperature 0, and a thinking model decoded greedily repeats one passage of
 # its thinking until the loop check stops it; with Ollama the request wins over the Modelfile.
 # temperature goes to aider's use_temperature, every other key to the request as is. Without
-# it, --backend mlx and a qwen4 model on Ollama get temperature 1.0, top_p 0.95, top_k 20, min_p 0
-# (qwen4's card), --backend openai gets Qwen's thinking sampling (temperature 0.6, top_p 0.95,
+# it, --backend mlx and a qwen4 model on Splash or Ollama get temperature 1.0, top_p 0.95, top_k
+# 20, min_p 0 (qwen4's card), another model on Splash gets Splash's default for its family (no
+# temperature sent), --backend openai gets Qwen's thinking sampling (temperature 0.6, top_p 0.95,
 # top_k 20, min_p 0) and another Ollama model gets aider's temperature 0: pass the card's values.
 # --iterate N (default 0, off): aider runs --test-cmd itself after each reply that edits a file
 # and, while it fails, sends the failure back for another reply, at most N more replies (aider's
@@ -96,7 +110,7 @@ refuse() { echo "$1: not in local-code-writer ($2)" >&2; exit 2; }
 
 BRIEF='' MODEL='' NUM_CTX='' REPO='' LANGUAGE=English EDIT_FORMAT='' MAP_TOKENS=0 TIMEOUT=0
 TEST_CMD='' TEST_DIR='' OUT='' FIX_CMD='' TEST_LANG='' DS4_DIR='' KEEP_SERVER=no SERVER_STARTED=no
-BACKEND=ollama THINK='' SAMPLING='' ITERATE=0 FIX_TIMEOUT=600
+BACKEND='' THINK='' SAMPLING='' ITERATE=0 FIX_TIMEOUT=600
 FINDINGS=()  # problems the review fixes
 NOTES=()     # expected facts of the run, reported apart: no effect on the status
 SCRIPT_DIR=$(cd "$(dirname -- "$0")" && pwd -P)
@@ -136,10 +150,27 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
-# The default model: qwen4-35B-A3B on Ollama (an abliterated build of Unsloth's dynamic
-# UD-Q4_K_XL GGUF), with its 262144-token window and thinking on. --backend mlx has no default
-# model (pass the folder, or set MLX_MODEL); its window defaults to the server's 262144.
-if [ "$BACKEND" = ollama ] && [ -z "$MODEL" ]; then
+# No --backend: Splash for the default model or a GGUF file, Ollama for a model name.
+BACKEND_NOTE=''
+if [ -z "$BACKEND" ]; then
+  case $MODEL in '' | *.[gG][gG][uU][fF]) BACKEND=splash ;; *) BACKEND=ollama ;; esac
+  BACKEND_NOTE=" (the default backend; pass --backend ollama for --think)"
+fi
+# The default model: qwen4-35B-A3B (an abliterated build of Unsloth's dynamic UD-Q4_K_XL GGUF)
+# on Splash, or the same GGUF imported into Ollama, with its 262144-token window and thinking
+# on. --backend mlx has no default model (pass the folder, or set MLX_MODEL); its window
+# defaults to the server's 262144.
+# Splash: SPLASH_GGUF is the file (empty: splash_server.sh's default), MODEL the id it serves.
+SPLASH_GGUF=''
+if [ "$BACKEND" = splash ]; then
+  SPLASH_GGUF=${MODEL:-${SPLASH_MODEL_DIR:-}} NUM_CTX=${NUM_CTX:-262144}
+  # Absolute: the server starts later, from another folder.
+  case $SPLASH_GGUF in "~/"*) SPLASH_GGUF=$HOME/${SPLASH_GGUF#"~/"} ;; esac
+  if [ -d "$SPLASH_GGUF" ]; then SPLASH_GGUF=$(cd "$SPLASH_GGUF" && pwd)
+  elif [ -f "$SPLASH_GGUF" ]; then SPLASH_GGUF=$(cd "$(dirname "$SPLASH_GGUF")" && pwd)/$(basename "$SPLASH_GGUF"); fi
+  bash "$SCRIPT_DIR/splash_server.sh" check ${SPLASH_GGUF:+--model-dir "$SPLASH_GGUF"} || exit 2
+  MODEL=$(bash "$SCRIPT_DIR/splash_server.sh" name ${SPLASH_GGUF:+--model-dir "$SPLASH_GGUF"})
+elif [ "$BACKEND" = ollama ] && [ -z "$MODEL" ]; then
   MODEL=qwen4-35b-a3b-abl-ud:q4_k_xl NUM_CTX=${NUM_CTX:-262144} THINK=${THINK:-true}
 elif [ "$BACKEND" = mlx ]; then
   MODEL=${MODEL:-${MLX_MODEL:-}} NUM_CTX=${NUM_CTX:-262144}
@@ -172,12 +203,20 @@ case $BACKEND in
     case $MLX_PORT in '' | *[!0-9]*) echo "MLX_PORT: a port number, not '$MLX_PORT'" >&2; exit 2 ;; esac
     export MLX_PORT OPENAI_API_BASE=http://127.0.0.1:$MLX_PORT/v1
     export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
+  splash) PROVIDER=openai
+    [ -z "$THINK" ] || refuse --think "with --backend splash$BACKEND_NOTE thinking is the model's (on for qwen4)"
+    [ -z "$DS4_DIR" ] || { echo "--ds4-dir needs --backend openai" >&2; exit 2; }
+    SPLASH_PORT=${SPLASH_PORT:-8001}
+    case $SPLASH_PORT in '' | *[!0-9]*) echo "SPLASH_PORT: a port number, not '$SPLASH_PORT'" >&2; exit 2 ;; esac
+    # The server starts with the run's window.
+    export SPLASH_PORT SPLASH_CTX=$NUM_CTX OPENAI_API_BASE=http://127.0.0.1:$SPLASH_PORT/v1
+    export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
   openai) PROVIDER=openai
     [ -z "$THINK" ] || refuse --think 'with --backend openai thinking is chosen by the model alias'
     [ -n "$DS4_DIR" ] && export OPENAI_API_BASE=${OPENAI_API_BASE:-http://127.0.0.1:8000/v1}
     [ -n "${OPENAI_API_BASE:-}" ] || { echo "OPENAI_API_BASE is not set (e.g. http://127.0.0.1:8000/v1), or pass --ds4-dir" >&2; exit 2; }
     export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
-  *) echo "--backend: mlx, openai or ollama, not $BACKEND" >&2; exit 2 ;;
+  *) echo "--backend: splash, ollama, mlx or openai, not $BACKEND" >&2; exit 2 ;;
 esac
 SAMPLING_TEMP='' SAMPLING_EXTRA=()
 for kv in $SAMPLING; do
@@ -327,6 +366,8 @@ on_exit() {
   if [ "$SERVER_STARTED" = yes ] && [ "$KEEP_SERVER" = no ]; then
     if [ "$BACKEND" = mlx ]; then
       LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/mlx_server.sh" down --only-started >&2 || true
+    elif [ "$BACKEND" = splash ]; then
+      LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/splash_server.sh" down --only-started >&2 || true
     else
       LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/ds4_server.sh" down --only-started >&2 || true
     fi
@@ -404,6 +445,23 @@ elif [ "$BACKEND" = mlx ]; then
   [ "$(bash "$SCRIPT_DIR/mlx_server.sh" model)" = "$MODEL" ] ||
     { echo "mlx_vlm.server at $OPENAI_API_BASE does not hold $MODEL" >&2; exit 2; }
   echo "mlx log: $(bash "$SCRIPT_DIR/mlx_server.sh" log)" >&2
+elif [ "$BACKEND" = splash ]; then
+  stage 'waiting for the GPU'
+  bash "$SCRIPT_DIR/gpu_turn.sh" take --for splash --api-base "$OPENAI_API_BASE" --pid $$ --stage "$OUT/stage" >&2 ||
+    { echo "gpu_turn.sh failed (above)" >&2; exit 2; }
+  # Start the server when it does not answer (it is stopped by the EXIT trap above). A server
+  # already answering must serve MODEL with the run's window. The server counts as this run's
+  # only when `up` says it started one (as with mlx).
+  stage 'starting or checking Splash'
+  up_rc=0
+  LTW_STATE_DIR=$STATE bash "$SCRIPT_DIR/splash_server.sh" up ${SPLASH_GGUF:+--model-dir "$SPLASH_GGUF"} 2>&1 | tee "$OUT/splash-up.txt" >&2 || up_rc=$?
+  if grep -q '^started pid ' "$OUT/splash-up.txt"; then SERVER_STARTED=yes; fi
+  [ "$up_rc" = 0 ] || { echo "Splash did not start or serves another model (see above)" >&2; exit 2; }
+  server_ctx=$(curl -sf -m 5 "$OPENAI_API_BASE/models" | python3 -I -c 'import json, sys; print((json.load(sys.stdin).get("data") or [{}])[0].get("context_length", ""))' 2> /dev/null || true)
+  [ -n "$server_ctx" ] || { echo "no window in $OPENAI_API_BASE/models: is Splash answering? (splash_server.sh status)" >&2; exit 2; }
+  [ "$server_ctx" = "$NUM_CTX" ] ||
+    { echo "--num-ctx $NUM_CTX, but the Splash server's window is $server_ctx: pass --num-ctx $server_ctx, or stop it (splash_server.sh down)" >&2; exit 2; }
+  echo "Splash log: $(bash "$SCRIPT_DIR/splash_server.sh" log)" >&2
 else
   ds4_port=$(sed -n 's#^[a-z]*://[^:/]*:\([0-9][0-9]*\).*#\1#p' <<< "${OPENAI_API_BASE:-}")
   ds4_port=${ds4_port:-8000}
@@ -479,9 +537,12 @@ done
   [ "$BACKEND" = ollama ] && [ -n "$THINK" ] && extra+=("think: $THINK")
   if [ -n "$SAMPLING" ]; then
     extra+=(${SAMPLING_EXTRA[@]+"${SAMPLING_EXTRA[@]}"})
-  elif [ "$BACKEND" = mlx ] || { [ "$BACKEND" = ollama ] && [[ $MODEL == *qwen4* ]]; }; then
+  elif [ "$BACKEND" = mlx ] || { [[ $BACKEND == ollama || $BACKEND == splash ]] && [[ $MODEL == *qwen4* ]]; }; then
     # qwen4's card (and the mlx default): temperature 1.0 with thinking (aider alone sends 0).
     temp=1.0 extra+=("top_p: 0.95" "top_k: 20" "min_p: 0")
+  elif [ "$BACKEND" = splash ]; then
+    # No temperature sent: Splash applies the family's published sampling.
+    temp=false
   elif [ "$BACKEND" = openai ]; then
     # Qwen's sampling for thinking mode. Without it aider sends temperature 0, and a thinking
     # model decoded greedily repeats one passage of its thinking until the window is full.
@@ -501,6 +562,12 @@ EOF
 if [ "$BACKEND" = ollama ]; then
   MODEL_LINE="$MODEL on Ollama (num_ctx $NUM_CTX, think ${THINK:-model default})"
   [ -n "$SAMPLING" ] || [[ $MODEL != *qwen4* ]] || MODEL_LINE="$MODEL_LINE; sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0"
+elif [ "$BACKEND" = splash ]; then
+  MODEL_LINE="$MODEL on Splash at $OPENAI_API_BASE (window $NUM_CTX, thinking the model's)"
+  if [ -z "$SAMPLING" ]; then
+    if [[ $MODEL == *qwen4* ]]; then MODEL_LINE="$MODEL_LINE; sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0"
+    else MODEL_LINE="$MODEL_LINE; sampling: Splash's default for the family"; fi
+  fi
 elif [ "$BACKEND" = mlx ]; then
   MODEL_LINE="$(basename "$MODEL") on mlx_vlm.server at $OPENAI_API_BASE (window $NUM_CTX, thinking on, replies up to ${MLX_MAX_TOKENS:-262144} tokens)"
   [ -n "$SAMPLING" ] || MODEL_LINE="$MODEL_LINE; sampling: temperature 1.0, top_p 0.95, top_k 20, min_p 0"
