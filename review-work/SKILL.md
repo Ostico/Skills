@@ -1,6 +1,6 @@
 ---
 name: review-work
-description: "Review completed implementation work with 5 parallel specialists — goal verification, hands-on QA execution, code quality, security audit, and context mining. All 5 must pass; one failure fails the review. Use when the user says review this work, review my changes, is this done, check before merge, or after finishing a feature and before opening a PR."
+description: "Review completed implementation work with 5 parallel specialists (goal verification, hands-on QA execution, code quality, security audit, context mining) plus a regression pass by the local-review skill when the work is committed. Every dimension must pass; one failure fails the review. Use when the user says review this work, review my changes, is this done, check before merge, or after finishing a feature and before opening a PR."
 ---
 
 ## Claude Code Harness Tool Compatibility
@@ -26,9 +26,9 @@ Pass `model` on every `Agent` call: a subagent cannot inherit a `[1m]` session m
 
 # Review Work - 5-Agent Parallel Review Orchestrator
 
-Launch 5 specialized sub-agents in parallel to review completed implementation work from every angle. All 5 must pass for the review to pass. If even ONE fails, the review fails.
+Launch 5 specialized sub-agents in parallel to review completed implementation work from every angle, next to a regression pass by local-review. Every dimension that runs must pass for the review to pass. If even ONE fails, the review fails.
 
-The 5 agents cover complementary concerns - together they form a comprehensive review that no single reviewer could match:
+The 5 agents cover complementary concerns - together they form a comprehensive review that no single reviewer could match. A sixth dimension, **Regressions**, is not an agent: it is a run of the `local-review` skill, a fixed pipeline that hunts behaviour changes between base and head (a decision moved in time, side effects left by a failure, a contract a caller relies on) and proves each one with a scenario and evidence a script has checked. It starts in Phase 0 and is gated in Phase 3 like the others.
 
 Agents Definition:
 - Oracle: `model="opus"`, with the `oh-my-claudecode` reviewer type matching the role — `verifier`, `code-reviewer`, or `security-reviewer`
@@ -76,6 +76,49 @@ git diff HEAD~1  # or: git diff main...HEAD
 # Check Makefile -> default target
 # Check docker-compose.yml -> services
 ```
+
+### Start the regression pass (local-review)
+
+Start it now, before Phase 1, so it runs while the five reviewers work. It takes a few minutes and
+spends Claude calls, at most the `--opus-budget-usd` you pass.
+
+Check, in one foreground Bash call from the repository:
+
+```bash
+test -f "$HOME/.claude/skills/local-review/scripts/local_review.py" && echo has-local-review
+git rev-parse --show-toplevel                      # REPO, an absolute path
+git rev-parse HEAD                                 # HEAD_SHA
+git status --porcelain | head -5                   # uncommitted changes, if any
+git diff --quiet <BASE>...HEAD && echo empty-diff
+echo "$HOME/.local/state/local-review/runs/$(date +%Y%m%d-%H%M%S)-review-work"   # LR_RUN
+```
+
+Skip the pass, and record the Regressions verdict as `NOT RUN` with the reason, when local-review is
+missing or the diff is empty. When there are uncommitted changes, run it anyway and say in the
+final report that it reviewed the commits only. local-review runs the project's static checks and
+tests on both trees, and its investigators may write and run a new test: when the branch comes
+from someone you do not trust, or the user cares about the spend, ask once before you start it.
+
+Copy REPO, HEAD_SHA and LR_RUN as literal values into your notes: shell variables do not survive
+between Bash calls. Then start it with the Bash tool and `run_in_background`, literal paths only:
+
+```bash
+python3 "$HOME/.claude/skills/local-review/scripts/local_review.py" --repo <REPO> \
+  --base <BASE> --head <HEAD_SHA> --run <LR_RUN> --opus-budget-usd 10
+```
+
+`<BASE>` is the base the DIFF was taken against. Do not poll; the completion notification arrives
+on its own. local-review reviews in two git worktrees under `<LR_RUN>`: it does not change the
+user's files or branch, though it registers the worktrees in the repository's `.git` until Phase 2
+removes them.
+
+Because the regression pass covers behavioural bugs, fill `{REGRESSION_NOTE}` in Agent 3's and
+Agent 4's prompts with this text when it runs, and with an empty string when it does not:
+
+> A separate regression pass (local-review) is tracing behaviour changes between base and head,
+> each proved with a scenario and checked file:line evidence. Do not spend your budget hunting
+> behavioural bugs in depth: keep correctness to what you see while reviewing your other
+> dimensions.
 
 For GOAL, CONSTRAINTS, BACKGROUND - review the full conversation history. The user's original message almost always contains the goal. Constraints often emerge during discussion. If anything critical is ambiguous, ask ONE focused question - not a checklist.
 
@@ -433,6 +476,8 @@ Read selectively; you have a context budget and exhausting it ends the review wi
 
 You are a senior staff engineer conducting a code review. Your standard: "Would I approve this PR without comments?"
 
+{REGRESSION_NOTE}
+
 REVIEW DIMENSIONS (examine each):
 
 1. **Correctness**: Logic errors, off-by-one, null/undefined handling, race conditions, resource leaks, unhandled promise rejections.
@@ -508,6 +553,8 @@ Read selectively; you have a context budget and exhausting it ends the review wi
 </diff>
 
 You are a security engineer. Review this diff exclusively for security vulnerabilities and anti-patterns. Ignore code style, naming, architecture - unless it directly creates a security risk.
+
+{REGRESSION_NOTE}
 
 SECURITY CHECKLIST:
 
@@ -649,8 +696,40 @@ On the `Workflow` path the verdicts are the script's return value - read them th
 | 3. Code Quality | pending | - |
 | 4. Security | pending | - |
 | 5. Context Mining | pending | - |
+| 6. Regressions (local-review) | pending / NOT RUN | - |
 
-Do NOT deliver the final report until ALL 5 have completed.
+Do NOT deliver the final report until ALL 5 have completed and the regression pass has finished or
+was not run. On the `Workflow` path the script returns while local-review may still be running:
+then end your response and wait for its completion notification; do not poll or sleep. The
+script's `passed` covers the five reviewers only; the verdict is Phase 3's, with Regressions.
+
+**Reading the regression pass.** When its command ends, note its exit code and read
+`<LR_RUN>/verdicts.json`: `kept` holds the findings the judge kept, each with `verdict.severity`
+(`blocking`, `important`, `minor`, `nit`, `intended`), a `title`, a `scenario` and `evidence` items
+(`tree` is `head` or `base`, `file` is relative to the repository root). `<LR_RUN>/report.md` is
+the readable report; its "Tasks not run" and "Limits hit" sections list what it did not cover;
+`<LR_RUN>/cost.json` key `opus_usd` is what it spent. `<LR_RUN>/run.log` says "nothing to review"
+when the base already holds the head.
+
+Its findings are claims. Before a `blocking` or `important` one fails the review, confirm it
+against the commit, not the user's checkout (it may be dirty or on another commit):
+`git -C <REPO> show <HEAD_SHA>:<file> | sed -n '<line-5>,<line+5>p'` (the base side: the merge-base
+of BASE and HEAD). Then, whatever the outcome, remove the worktrees:
+`python3 "$HOME/.claude/skills/local-review/scripts/local_review.py" --clean <LR_RUN>`.
+
+Gate on `verdicts.json` first, then on the exit code. `nit`, `intended` and `minor` never gate.
+
+| local-review result | Regressions verdict |
+|---|---|
+| `verdicts.json` has a kept `blocking` or `important` finding you confirmed (exit 0 or 1) | FAIL |
+| a kept `blocking` or `important` finding you could not confirm or refute | INCOMPLETE, and list it as unconfirmed |
+| exit 0, no kept `blocking` or `important` finding, "Tasks not run" and "Limits hit" empty | PASS (list the `minor` ones as findings) |
+| exit 0, as above, but tasks not run or limits hit | PASS (partial): name every gap in the report |
+| any other non-zero exit, or no `verdicts.json` | INCOMPLETE: the dimension is unreviewed |
+| "nothing to review" in `run.log`, or skipped in Phase 0 | NOT RUN, with the reason; it does not withhold the pass |
+
+A finding that the regression pass and a reviewer both report is one finding: merge them in the
+final report and name both sources.
 
 ---
 
@@ -658,9 +737,10 @@ Do NOT deliver the final report until ALL 5 have completed.
 
 <verdict_logic>
 
-ALL 5 agents returned PASS → **REVIEW PASSED**
-ANY agent returned FAIL → **REVIEW FAILED - criteria not met**
-ANY agent did not return a verdict, or returned no findings AND no verified-OK list → **REVIEW INCOMPLETE - that dimension is unreviewed.** Name the dimension. An unreviewed dimension withholds the pass; silence from a reviewer is not evidence of a clean result.
+Rule in this order:
+1. ANY agent returned FAIL, or Regressions is FAIL → **REVIEW FAILED - criteria not met**. Name any unreviewed dimension too.
+2. Else ANY agent did not return a verdict, or returned no findings AND no verified-OK list, or Regressions is INCOMPLETE → **REVIEW INCOMPLETE - that dimension is unreviewed.** Name the dimension. An unreviewed dimension withholds the pass; silence from a reviewer is not evidence of a clean result.
+3. Else (all 5 agents PASS, Regressions PASS, PASS (partial) or NOT RUN) → **REVIEW PASSED**.
 
 </verdict_logic>
 
@@ -669,7 +749,7 @@ Compile the final report in this format:
 ```markdown
 # Review Work - Final Report
 
-## Overall Verdict: PASSED / FAILED
+## Overall Verdict: PASSED / FAILED / INCOMPLETE
 
 | # | Review Area | Agent Type | Verdict | Confidence |
 |---|------------|------------|---------|------------|
@@ -678,6 +758,7 @@ Compile the final report in this format:
 | 3 | Code Quality | Oracle | PASS/FAIL | HIGH/MED/LOW |
 | 4 | Security (supplementary) | Oracle | PASS/FAIL | Severity |
 | 5 | Context Mining | Sysiphus Junior | PASS/FAIL | HIGH/MED/LOW |
+| 6 | Regressions | local-review | PASS/FAIL/INCOMPLETE/NOT RUN | kept findings by severity, USD spent |
 
 ## Blocking Issues
 [Aggregated from all agents - deduplicated, prioritized]
