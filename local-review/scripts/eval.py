@@ -53,7 +53,9 @@ def matches(exp: dict, f: dict) -> bool:
     if not all(re.search(rx, text, re.I | re.S) for rx in exp.get("match", [])):
         return False
     if exp.get("file"):
-        return any(e["file"].endswith(exp["file"]) for e in f.get("evidence", []))
+        want = exp["file"].removeprefix("./")
+        return any(e["file"].removeprefix("./") == want or e["file"].endswith("/" + want)
+                   for e in f.get("evidence", []))
     return True
 
 
@@ -73,7 +75,8 @@ def run_case(case: dict, args, stamp: str) -> dict:
     others = [*v.get("rejected", []), *[d["finding"] for d in v.get("dropped", [])]]
     exp_res = []
     for exp in case.get("expect", []):
-        hit = next((f["task"] for f in kept if matches(exp, f)), None)
+        # A finding the judge marked "intended" says the behaviour is wanted: that is a miss.
+        hit = next((f["task"] for f in kept if (f.get("verdict") or {}).get("severity") != "intended" and matches(exp, f)), None)
         seen = next((f["task"] for f in others if matches(exp, f)), None)
         exp_res.append({"id": exp["id"], "found_by": hit, "seen_not_kept": seen if not hit else None})
     n = len(exp_res)
@@ -159,7 +162,10 @@ def main() -> int:
     (RESULTS / f"{stamp}.md").write_text(render(results))
     print(render(results))
     print(f"results: {jpath}\nmark each kept finding's user_verdict, then: eval.py score {jpath}")
-    return 0
+    missed = [r["name"] for r in results if r["golden"] and not all(e["found_by"] for e in r["expects"])]
+    if missed:
+        print(f"golden case missed: {', '.join(missed)}", file=sys.stderr)
+    return 1 if missed else 0
 
 
 if __name__ == "__main__":

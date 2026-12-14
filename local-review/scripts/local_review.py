@@ -67,6 +67,7 @@ DEFAULTS = {
     "gpu_wait": 600,         # seconds to wait for the GPU before T1 work goes to T2
     "opus_budget_usd": 15.0, # budget for all Claude calls of a run, whatever the model
     "opus_task_usd": 4.0,    # cap per Claude investigator
+    "opus_call_usd": 5.0,    # cap per Claude call that has no cap of its own (planner, judge, cards)
     "opus_model": "opus",    # planner, heavy lenses, escalations, judge, architecture
     "light_model": "sonnet", # light lenses when T1 is off; escalates to opus_model
     "card_model": "haiku",   # S2 cards when T1 is off
@@ -77,11 +78,27 @@ DEFAULTS = {
     "t2_steps": 25,
     "t1_timeout": 900,       # seconds per local request
     "t2_timeout": 1500,      # seconds per Opus call
-    "t2_allow": [],          # extra allowedTools rules for Opus investigators
+    "t2_allow": [],          # extra allowedTools rules for Claude investigators
+    "test_dirs": ["tests", "test", "spec", "__tests__"],  # where investigators may write throwaway tests
     "max_prompt_tokens": 150000,
 }
 
 EM_DASH = "\u2014"
+
+# Set by the SIGINT/SIGTERM handler: no new model call starts, running `claude -p` groups are killed.
+STOP = threading.Event()
+CHILDREN: set = set()
+CHILD_LOCK = threading.Lock()
+
+
+def stop_children() -> None:
+    with CHILD_LOCK:
+        procs = list(CHILDREN)
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 # ----------------------------------------------------------------------------- utilities
@@ -292,6 +309,8 @@ class Run:
             "opus_calls": 0, "opus_usd": 0.0, "opus_in": 0, "opus_out": 0,
             "local_calls": 0, "local_in": 0, "local_out": 0, "stages": {}, "cache_hits": 0}
         self.limits = read_json(self.dir / "limits.json", None) or {}
+        self.reserved = 0.0
+        self.budget_cond = threading.Condition(self.lock)
         self.t1 = T1(self)
         self.created_tests: set[str] = set()
 
@@ -356,7 +375,30 @@ class Run:
             write_json(self.dir / "cost.json", self.cost)
 
     def opus_left(self) -> float:
+        """Budget not yet spent (reservations not counted)."""
         return float(self.cfg["opus_budget_usd"]) - self.cost["opus_usd"]
+
+    def reserve(self, cap_usd: float | None) -> float:
+        """Reserve the cap of one call, so parallel calls cannot spend past the run budget together.
+        When other calls hold the budget, wait for them to finish: their unspent reservation comes
+        back. Fail only when the spent part leaves less than 0.05 USD."""
+        with self.budget_cond:
+            while True:
+                left = self.opus_left()
+                if left < 0.05:
+                    raise BudgetExhausted(f"Claude budget of {self.cfg['opus_budget_usd']} USD spent")
+                if STOP.is_set():
+                    raise StageError("run stopped")
+                want = min(left, cap_usd or float(self.cfg["opus_call_usd"]))
+                if left - self.reserved >= want:
+                    self.reserved += want
+                    return want
+                self.budget_cond.wait(timeout=1.0)
+
+    def release(self, budget: float) -> None:
+        with self.budget_cond:
+            self.reserved -= budget
+            self.budget_cond.notify_all()
 
     def path(self, stage: str) -> Path:
         return self.dir / STAGE_FILES[stage]
@@ -502,10 +544,18 @@ def opus(run: Run, stage: str, system: str, message: str, schema: dict, *, tools
     key = sha("t2", stage, model, system, message, schema, tools, allowed, cache_extra)
     if (hit := run.cache_get(key)) is not None:
         return hit
-    left = run.opus_left()
-    if left < 0.05:
-        raise BudgetExhausted(f"Claude budget of {run.cfg['opus_budget_usd']} USD spent")
-    budget = min(left, cap_usd) if cap_usd else left
+    if STOP.is_set():
+        raise StageError("run stopped")
+    budget = run.reserve(cap_usd)
+    try:
+        return _claude_call(run, stage, system, message, schema, model, key, budget, tools=tools,
+                            allowed=allowed, cwd=cwd, add_dirs=add_dirs)
+    finally:
+        run.release(budget)
+
+
+def _claude_call(run: Run, stage: str, system: str, message: str, schema: dict, model: str, key: str,
+                 budget: float, *, tools, allowed, cwd, add_dirs) -> dict:
     cmd = ["claude", "-p", "--model", model, "--output-format", "json",
            "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
            "--json-schema", json.dumps(schema), "--append-system-prompt", system,
@@ -520,15 +570,26 @@ def opus(run: Run, stage: str, system: str, message: str, schema: dict, *, tools
         cmd += ["--tools", ""]
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE",)}
     t0 = time.time()
+    # A new session, so a terminal Ctrl-C reaches only us; the signal handler kills the group.
+    proc = subprocess.Popen(cmd, cwd=cwd or run.dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    with CHILD_LOCK:
+        CHILDREN.add(proc)
     try:
-        p = subprocess.run(cmd, cwd=cwd or run.dir, input=message, capture_output=True, text=True,
-                           timeout=int(run.cfg["t2_timeout"]), env=env)
+        out, err = proc.communicate(message, timeout=int(run.cfg["t2_timeout"]))
     except subprocess.TimeoutExpired as e:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.communicate()
         raise StageError(f"{model} call timed out after {run.cfg['t2_timeout']} s") from e
+    finally:
+        with CHILD_LOCK:
+            CHILDREN.discard(proc)
+    if STOP.is_set():
+        raise StageError("run stopped")
     try:
-        data = json.loads(p.stdout)
+        data = json.loads(out)
     except json.JSONDecodeError as e:
-        raise StageError(f"claude -p exit {p.returncode}: {(p.stderr or p.stdout)[-500:]}") from e
+        raise StageError(f"claude -p exit {proc.returncode}: {(err or out)[-500:]}") from e
     usage = data.get("usage") or {}
     usd = float(data.get("total_cost_usd") or 0)
     tok_in = (usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
@@ -540,7 +601,10 @@ def opus(run: Run, stage: str, system: str, message: str, schema: dict, *, tools
         raise StageError(f"{model} error ({data.get('terminal_reason')}): {str(data.get('result'))[:400]}")
     obj = data.get("structured_output")
     if obj is None:
-        obj = extract_json(data.get("result") or "")
+        try:
+            obj = extract_json(data.get("result") or "")
+        except ValueError as e:
+            raise StageError(f"{model} reply has no JSON: {e}") from e
     errs = validate(obj, schema)
     if errs:
         raise StageError(f"{model} reply did not validate: {'; '.join(errs[:5])}")
@@ -557,7 +621,26 @@ def system_prompt(*names: str) -> str:
 def parse_diff(text: str) -> list[dict]:
     files, cur, hunk = [], None, None
     old_no = new_no = 0
+    old_left = new_left = 0  # lines still owed by the open hunk; headers are read only at 0
     for line in text.splitlines():
+        if hunk is not None and (old_left > 0 or new_left > 0):
+            hunk["text"].append(line)
+            if line.startswith("+"):
+                hunk["added"].append(new_no)
+                cur["added"].append(new_no)
+                new_no += 1
+                new_left -= 1
+            elif line.startswith("-"):
+                hunk["removed"].append(old_no)
+                cur["removed"].append(old_no)
+                old_no += 1
+                old_left -= 1
+            elif not line.startswith("\\"):
+                old_no += 1
+                new_no += 1
+                old_left -= 1
+                new_left -= 1
+            continue
         if line.startswith("diff --git "):
             m = re.match(r"diff --git a/(.*) b/(.*)", line)
             cur = {"old": m.group(1) if m else None, "new": m.group(2) if m else None,
@@ -583,23 +666,14 @@ def parse_diff(text: str) -> list[dict]:
             if not m:
                 continue
             old_no, new_no = int(m.group(1)), int(m.group(3))
-            hunk = {"old_start": old_no, "old_len": int(m.group(2) or 1), "new_start": new_no,
-                    "new_len": int(m.group(4) or 1), "context": m.group(5), "text": [line],
+            old_left = int(m.group(2)) if m.group(2) is not None else 1
+            new_left = int(m.group(4)) if m.group(4) is not None else 1
+            hunk = {"old_start": old_no, "old_len": old_left, "new_start": new_no,
+                    "new_len": new_left, "context": m.group(5), "text": [line],
                     "added": [], "removed": []}
             cur["hunks"].append(hunk)
-        elif hunk is not None:
+        elif hunk is not None and line.startswith("\\"):
             hunk["text"].append(line)
-            if line.startswith("+"):
-                hunk["added"].append(new_no)
-                cur["added"].append(new_no)
-                new_no += 1
-            elif line.startswith("-"):
-                hunk["removed"].append(old_no)
-                cur["removed"].append(old_no)
-                old_no += 1
-            elif not line.startswith("\\"):
-                old_no += 1
-                new_no += 1
     for f in files:
         for h in f["hunks"]:
             h["text"] = "\n".join(h["text"])
@@ -690,11 +764,12 @@ def stage_s0(run: Run) -> None:
                 ok, detail = False, "timed out"
             if not ok:
                 run.limit("S0", "setup", f"`{cmd}` failed in {t}", detail)
-    diff =git("diff", "--no-color", "-M", "-U5", base, head, cwd=run.repo)
+    diff_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"]
+    diff = git("diff", *diff_flags, "-M", "-U5", base, head, cwd=run.repo)
     (run.dir / "diff.patch").write_text(diff)
     files = parse_diff(diff)
     numstat = {}
-    for line in git("diff", "--numstat", "-M", base, head, cwd=run.repo).splitlines():
+    for line in git("diff", "--numstat", "--no-ext-diff", "-M", base, head, cwd=run.repo).splitlines():
         a, d, p = line.split("\t", 2)
         numstat[p] = (a, d)
     log = git("log", "--reverse", "--format=%H%x1f%an%x1f%s%x1f%b%x1e", f"{base}..{head}", cwd=run.repo)
@@ -764,7 +839,7 @@ def rel_to_tree(path: str, tree: Path) -> str:
     for root in {str(tree), str(tree.resolve())}:
         if p.startswith(root + "/"):
             return p[len(root) + 1:]
-    return p.lstrip("./")
+    return p.removeprefix("./")
 
 
 def parse_static(parser: str, stdout: str, stderr: str, tree: Path) -> list[dict]:
@@ -1061,7 +1136,7 @@ def stage_s2(run: Run) -> None:
         def write_group(i: int, group: list) -> dict:
             material = "\n\n=====\n\n".join(unit_material(u) for u in group)
             return opus(run, f"S2-g{i + 1}", system + "\n\nWrite one card per unit, in the same order.",
-                        head_chars(material, 400000), CARDS_SCHEMA, model=via)
+                        capped(run, "S2", f"card group {i + 1} material", material, 400000), CARDS_SCHEMA, model=via)
 
         with cf.ThreadPoolExecutor(n) as pool:
             futs = {pool.submit(write_group, i, g): g for i, g in enumerate(groups) if g}
@@ -1098,7 +1173,14 @@ def cards_digest(cards: dict, files: set | None = None) -> str:
 
 # ----------------------------------------------------------------------------- S3 planner
 
-def context_block(run: Run, diff_cap: int = 300000) -> str:
+def capped(run: Run, stage: str, what: str, text: str, n: int) -> str:
+    """head_chars, with the cut logged as a limit (no silent caps)."""
+    if len(text) > n:
+        run.limit(stage, "cap", f"{what} cut to {n} chars", f"{len(text)} chars")
+    return head_chars(text, n)
+
+
+def context_block(run: Run, diff_cap: int = 300000, stage: str = "S3") -> str:
     intake = read_json(run.path("S0"))
     static = read_json(run.path("S1"), {}) or {}
     cards = read_json(run.path("S2"), {}) or {}
@@ -1123,7 +1205,7 @@ def context_block(run: Run, diff_cap: int = 300000) -> str:
         f"## Project rules\n{rules}",
         "## Static checks\n" + ("\n".join(st) or "(none configured)"),
         "## Context cards\n" + (cards_digest(cards) or "(none)"),
-        "## Diff\n" + head_chars(diff, diff_cap),
+        "## Diff\n" + capped(run, stage, "diff", diff, diff_cap),
     ])
 
 
@@ -1134,9 +1216,15 @@ def stage_s3(run: Run) -> None:
     res = opus(run, "S3", system, context_block(run), PLAN_SCHEMA)
     tasks = sorted(res["tasks"], key=lambda t: t.get("priority", 99))
     seen = set()
-    for i, t in enumerate(tasks, 1):
+    ids = {t["id"] for t in tasks}
+    n = 0
+    for t in tasks:
         if t["id"] in seen or not re.fullmatch(r"[\w-]+", t["id"]):
-            t["id"] = f"t{i:02d}"
+            while True:
+                n += 1
+                if f"t{n:02d}" not in ids and f"t{n:02d}" not in seen:
+                    break
+            t["id"] = f"t{n:02d}"
         seen.add(t["id"])
         if t["lens"] in T2_ONLY and t["tier"] != "T2":
             run.log(f"S3: {t['id']} lens {t['lens']} is T2 only; tier set to T2")
@@ -1165,6 +1253,12 @@ def test_cmd(run: Run, name: str, file: str) -> str | None:
     return tpl.replace("{name}", shlex.quote(name or "")).replace("{file}", shlex.quote(file))
 
 
+def is_test_file(run: Run, rel: str) -> bool:
+    parts = Path(rel).parts
+    return (len(parts) > 1 and parts[0] in run.cfg["test_dirs"]
+            and re.search(r"(?i)(test|spec)", Path(rel).name) is not None)
+
+
 def t1_tool(run: Run, act: dict) -> str:
     a = act.get("action")
     if a == "read":
@@ -1177,7 +1271,7 @@ def t1_tool(run: Run, act: dict) -> str:
         return f"{act['file']} ({act.get('tree', 'head')}) lines {s}-{e} of {len(lines)}:\n" + numbered(lines, s, e, 260)
     if a == "grep":
         tree = run.tree(act.get("tree", "head"))
-        cmd = ["git", "grep", "-n", "-I", "-E", act["pattern"]]
+        cmd = ["git", "grep", "-n", "-I", "-E", "-e", act["pattern"]]
         if act.get("path"):
             safe_path(tree, act["path"])
             cmd += ["--", act["path"]]
@@ -1189,6 +1283,8 @@ def t1_tool(run: Run, act: dict) -> str:
         if act.get("lang"):
             cmd += ["-l", act["lang"]]
         if act.get("path"):
+            if str(act["path"]).startswith("-"):
+                return "refused: a path cannot start with '-'"
             safe_path(tree, act["path"])
             cmd.append(act["path"])
         p = sh(cmd, cwd=tree, timeout=60)
@@ -1202,12 +1298,21 @@ def t1_tool(run: Run, act: dict) -> str:
         args = [str(x) for x in act.get("args", [])]
         if not args or args[0] not in ("log", "show", "blame", "diff"):
             return "refused: only git log, show, blame, diff"
-        if any(x.startswith(("--output", "--ext-diff", "-o")) for x in args[1:]):
-            return "refused: no output files or external diff"
+        bad_flags = ("--output", "--ext-diff", "--textconv", "--no-index", "--contents", "--open-files",
+                     "--exec", "--upload", "-o", "-O", "-c")
+        for x in args[1:]:
+            if x.startswith(bad_flags):
+                return f"refused: flag {x.split('=')[0]} is not allowed"
+            val = x.split("=", 1)[1] if x.startswith("-") and "=" in x else x
+            if val.startswith(("/", "~")) or ".." in Path(val.split(":")[-1]).parts:
+                return "refused: paths must stay inside the worktree"
         p = sh(["git", "--no-pager", *args], cwd=run.head_tree, timeout=60)
         return head_chars(p.stdout + p.stderr, 8000) or "(empty)"
     if a == "write_test":
         rel = act["file"]
+        if not is_test_file(run, rel):
+            return ("refused: write_test writes test files only, under "
+                    + ", ".join(run.cfg["test_dirs"]) + ", with test or spec in the file name")
         p = safe_path(run.head_tree, rel)
         tracked = sh(["git", "ls-files", "--error-unmatch", rel], cwd=run.head_tree).returncode == 0
         if tracked or (p.exists() and rel not in run.created_tests):
@@ -1219,6 +1324,7 @@ def t1_tool(run: Run, act: dict) -> str:
             run.created_tests.add(rel)
         return f"written {rel}"
     if a == "run_test":
+        safe_path(run.head_tree, act["file"])
         cmd = test_cmd(run, act.get("name", ""), act["file"])
         if not cmd:
             return "refused: no test_one command configured"
@@ -1248,7 +1354,10 @@ def task_context(run: Run, task: dict) -> str:
 
 def t1_investigate(run: Run, task: dict) -> dict:
     """The T1 loop. Returns a finding, or {"_escalate": reason, ...}."""
-    key = sha("t1-task", run.t1.model, task, read_json(run.path("S0"))["head"])
+    intake = read_json(run.path("S0"))
+    key = sha("t1-task", run.t1.model, task, intake["base"], intake["head"], run.cfg["t1_steps"],
+              run.cfg.get("test_one"), system_prompt("s4-investigator.md", "s4-t1-tools.md",
+                                                     f"lens-{task['lens']}.md"), task_context(run, task))
     if (hit := run.cache_get(key)) is not None:
         return hit
     system = system_prompt("s4-investigator.md", "s4-t1-tools.md", f"lens-{task['lens']}.md")
@@ -1256,13 +1365,17 @@ def t1_investigate(run: Run, task: dict) -> dict:
     messages = [{"role": "system", "content": system}, {"role": "user", "content": task_context(run, task)}]
     invalid, steps, cap = 0, 0, int(run.cfg["t1_steps"])
     while True:
+        if STOP.is_set():
+            raise T1Unavailable("run stopped")
         text = run.t1.chat(messages)
         err, obj, fin = "", {}, {}
         try:
             obj = extract_json(text)
             err = "; ".join(validate(obj, T1_ACTION_SCHEMA))
             if not err and obj["action"] == "final":
-                fin = obj.get("finding") or {}
+                fin = obj.get("finding")
+                if not isinstance(fin, dict):
+                    raise ValueError("finding must be an object")
                 fin["task"] = task["id"]
                 err = "; ".join(validate(fin, FINDING_SCHEMA)[:6])
         except ValueError as e:
@@ -1294,13 +1407,33 @@ def t1_investigate(run: Run, task: dict) -> dict:
                       + ("\nNo actions left: reply with the final action now." if left == 0 else "")}]
 
 
+INTERPRETERS = {"php", "python", "python3", "node", "bash", "sh", "zsh", "ruby", "perl", "npx", "env"}
+
+
+def read_rules(run: Run) -> list[str]:
+    """Read rules scoped to the two worktrees. Grep and Glob follow them. A bare "Read" rule
+    would let the model read any file on disk (checked with a probe on 2026-12-14)."""
+    return [f"Read(/{run.head_tree}/**)", f"Read(/{run.base_tree}/**)"]
+
+
 def t2_allowed(run: Run) -> list[str]:
-    allowed = ["Read", "Grep", "Glob", "Write", "Edit", "Bash(git log:*)", "Bash(git show:*)",
-               "Bash(git blame:*)", "Bash(git diff:*)", "Bash(git grep:*)", "Bash(ast-grep:*)"]
-    for k in ("tests", "test_one"):
-        if run.cfg.get(k):
-            prefix = " ".join(shlex.split(run.cfg[k].replace("{junit}", "x"))[:1])
-            allowed.append(f"Bash({prefix}:*)")
+    """Investigator permissions under --permission-mode dontAsk. Writes go only to new test files
+    in the head worktree's test folders (Edit rules govern the Write tool); Bash runs only the
+    configured one-test command. No git and no ast-grep: their flags can write or read anywhere."""
+    allowed = read_rules(run)
+    allowed += [f"Edit(/{run.head_tree}/{d}/**)" for d in run.cfg["test_dirs"] if (run.head_tree / d).is_dir()]
+    tpl = run.cfg.get("test_one")
+    if tpl:
+        toks = []
+        for tok in shlex.split(tpl):
+            if tok.startswith("-") or "{" in tok:
+                break
+            toks.append(tok)
+        if toks and not (len(toks) == 1 and Path(toks[0]).name in INTERPRETERS):
+            allowed.append(f"Bash({' '.join(toks)}:*)")
+        else:
+            run.limit("S4", "permissions", "investigators cannot run tests",
+                      f"test_one starts with a bare interpreter: {tpl}")
     return allowed + list(run.cfg.get("t2_allow") or [])
 
 
@@ -1312,17 +1445,21 @@ def t2_investigate(run: Run, task: dict, prior: dict | None = None, model: str |
         f"The BASE worktree is: {run.base_tree}\nBoth are disposable checkouts. Cite files with "
         "paths relative to the worktree root, and say which tree.",
     ]
+    extra.append("## Tools\nRead, Grep and Glob work in the two worktrees only. There is no git: the diff "
+                 "and the commits are above, and the BASE worktree holds the old code.")
     if run.cfg.get("test_one"):
         extra.append(f"## Tests\nRun one test with: {run.cfg['test_one']} (in the head worktree). "
-                     "You may write a throwaway test file under the project's test folder in the head "
-                     "worktree to reproduce the scenario; name it in repro_test.")
+                     "You may write a NEW throwaway test file with the Write tool under one of these "
+                     f"folders of the head worktree: {', '.join(run.cfg['test_dirs'])}; put the task id "
+                     f"({task['id']}) in its file name and name it in repro_test. Never change an "
+                     "existing file.")
     if prior:
         extra.append("## Escalated from a lighter model\nThe lighter model's attempt is below. Verify it "
                      "from the code; do not trust it.\nReason for escalation: "
                      f"{prior.get('_escalate')}\n" + json.dumps(prior.get("prior"), indent=1, ensure_ascii=False))
     msg = task_context(run, task) + "\n\n" + "\n\n".join(extra)
     fin = opus(run, f"S4-{task['id']}", system, msg, FINDING_SCHEMA,
-               tools=["Read", "Grep", "Glob", "Bash", "Write", "Edit"], allowed=t2_allowed(run),
+               tools=["Read", "Grep", "Glob", "Bash", "Write"], allowed=t2_allowed(run),
                cwd=run.head_tree, add_dirs=[run.base_tree], cap_usd=float(run.cfg["opus_task_usd"]),
                cache_extra=read_json(run.path("S0"))["head"], model=model)
     fin["task"] = task["id"]
@@ -1352,16 +1489,16 @@ def light_investigate(run: Run, task: dict) -> dict:
 
 
 def investigate(run: Run, task: dict, tier: str, prior=None) -> dict:
+    if tier == "LIGHT":
+        return light_investigate(run, task)
     if tier == "T1":
-        if run.args.t1 == "off":
-            return light_investigate(run, task)
         if not run.t1.available():
             run.limit("S4", "moved", f"{task['id']} moved to {run.cfg['light_model']}", run.t1.reason)
-            return light_investigate(run, task)
+            return {"_escalate": f"T1 unavailable: {run.t1.reason}", "task": task["id"], "_moved": True}
         try:
             fin = t1_investigate(run, task)
         except T1Unavailable as e:
-            return {"_escalate": f"T1 failed: {e}", "task": task["id"]}
+            return {"_escalate": f"T1 failed: {e}", "task": task["id"], "_moved": True}
         if "_escalate" not in fin and fin["result"] == "finding":
             problems = check_evidence(run, fin, run_repro=False)
             if problems:
@@ -1381,11 +1518,30 @@ def stage_s4(run: Run) -> None:
     pending = {}
 
     def submit(task, tier, prior=None):
-        pool = t1_pool if tier == "T1" and run.t1.state != "off" else t2_pool
+        if tier == "T1" and run.args.t1 == "off":
+            tier = "LIGHT"
+        pool = t1_pool if tier == "T1" else t2_pool
         pending[pool.submit(investigate, run, task, tier, prior)] = (task, tier)
 
     for t in tasks.values():
         submit(t, t["tier"])
+    try:
+        _drain_s4(run, pending, submit, results, errors)
+    except BaseException:
+        STOP.set()
+        for pool in (t1_pool, t2_pool):
+            pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    t1_pool.shutdown()
+    t2_pool.shutdown()
+    ordered = [results[i] for i in tasks if i in results]
+    write_json(run.path("S4"), {"findings": ordered, "errors": errors,
+                                "created_tests": sorted(run.created_tests)})
+    n = sum(1 for r in ordered if r["result"] == "finding")
+    run.log(f"S4: {n} findings, {len(ordered) - n} no-issue, {len(errors)} errors")
+
+
+def _drain_s4(run: Run, pending: dict, submit, results: dict, errors: list) -> None:
     while pending:
         done, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
         for f in done:
@@ -1401,26 +1557,35 @@ def stage_s4(run: Run) -> None:
                 errors.append({"task": task["id"], "error": f"{type(e).__name__}: {str(e)[:300]}"})
                 continue
             if "_escalate" in res:
-                if not res.get("_moved"):
+                if res.get("_moved"):
+                    run.log(f"S4: {task['id']} moved to {run.cfg['light_model']} ({res['_escalate']})")
+                    submit(task, "LIGHT")
+                else:
                     run.log(f"S4: {task['id']} escalated to {run.cfg['opus_model']} ({res['_escalate']})")
-                submit(task, "T2", None if res.get("_moved") else res)
+                    submit(task, "T2", res)
                 continue
             results[task["id"]] = res
             run.log(f"S4: {task['id']} {res['_meta'].get('model') or res['_meta']['tier']}: {res['result']}"
                     + (f" ({res['confidence']}) {res['title']}" if res["result"] == "finding" else ""))
-    t1_pool.shutdown()
-    t2_pool.shutdown()
-    ordered = [results[i] for i in tasks if i in results]
-    write_json(run.path("S4"), {"findings": ordered, "errors": errors,
-                                "created_tests": sorted(run.created_tests)})
-    n = sum(1 for r in ordered if r["result"] == "finding")
-    run.log(f"S4: {n} findings, {len(ordered) - n} no-issue, {len(errors)} errors")
 
 
 # ----------------------------------------------------------------------------- S5 judge
 
 def norm_ws(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
+
+
+_BLOBS: dict = {}
+
+
+def blob_lines(run: Run, which: str, file: str) -> list[str]:
+    sha_ = read_json(run.path("S0"))["base" if which == "base" else "head"]
+    file = file.removeprefix("./")
+    k = (sha_, file)
+    if k not in _BLOBS:
+        p = sh(["git", "show", f"{sha_}:{file}"], cwd=run.repo)
+        _BLOBS[k] = p.stdout.splitlines() if p.returncode == 0 else []
+    return _BLOBS[k]
 
 
 def check_evidence(run: Run, fin: dict, run_repro: bool = True) -> list[str]:
@@ -1435,13 +1600,14 @@ def check_evidence(run: Run, fin: dict, run_repro: bool = True) -> list[str]:
         except ValueError as e:
             problems.append(str(e))
             continue
-        lines = file_lines(tree, ev["file"])
+        # The commit, not the worktree: a file the model wrote or changed during the review is no evidence.
+        lines = blob_lines(run, ev["tree"], ev["file"])
         if not lines:
-            problems.append(f"{ev['tree']}:{ev['file']} does not exist")
+            problems.append(f"{ev['tree']}:{ev['file']} is not in the {ev['tree']} commit")
             continue
         q = norm_ws(ev.get("quote", ""))
-        if not q:
-            problems.append(f"{ev['file']}:{ev['line']} has an empty quote")
+        if len(q) < 8 or not re.search(r"\w", q):
+            problems.append(f"{ev['file']}:{ev['line']} quote too short to check: {q!r}")
             continue
         ln = int(ev["line"])
         span = ev["quote"].strip("\n").count("\n") + 1  # a quote may cover several lines
@@ -1475,10 +1641,9 @@ def run_repro_test(run: Run, rt: dict) -> dict:
         return {"error": str(e)}
     if not src.is_file():
         return {"error": f"{rt['file']} not found in head"}
-    if not dst.exists():
-        if not dst.parent.is_dir():
-            return {"error": f"folder of {rt['file']} missing in base"}
-        shutil.copyfile(src, dst)
+    if not dst.parent.is_dir():
+        return {"error": f"folder of {rt['file']} missing in base"}
+    shutil.copyfile(src, dst)  # always: a stale copy from an earlier task or run would lie
     cmd = test_cmd(run, rt["name"], rt["file"])
     if not cmd:
         return {"error": "no test_one command configured"}
@@ -1536,7 +1701,7 @@ def stage_s5(run: Run) -> None:
             f"## Sandbox\nHEAD worktree: {run.head_tree} (your working directory)\nBASE worktree: {run.base_tree}",
         ])
         res = opus(run, "S5", system_prompt("s5-judge.md"), msg, VERDICTS_SCHEMA,
-                   tools=["Read", "Grep", "Glob"], allowed=["Read", "Grep", "Glob"], cwd=run.head_tree,
+                   tools=["Read", "Grep", "Glob"], allowed=read_rules(run), cwd=run.head_tree,
                    add_dirs=[run.base_tree], cache_extra=intake["head"])
         verdicts = res["verdicts"]
     by_task = {v["finding"]: v for v in verdicts}
@@ -1558,7 +1723,7 @@ def stage_s5(run: Run) -> None:
 def stage_s6(run: Run) -> None:
     v = read_json(run.path("S5"), {}) or {}
     kept = [{k: x for k, x in f.items() if not k.startswith("_")} for f in v.get("kept", [])]
-    msg = context_block(run, diff_cap=250000) + "\n\n## Kept findings\n" + json.dumps(kept, indent=1, ensure_ascii=False)
+    msg = context_block(run, diff_cap=250000, stage="S6") + "\n\n## Kept findings\n" + json.dumps(kept, indent=1, ensure_ascii=False)
     res = opus(run, "S6", system_prompt("s6-architecture.md"), msg, ARCH_SCHEMA)
     write_json(run.path("S6"), res)
     run.log(f"S6: merge risk {res['merge_risk']}, {len(res['invariants'])} invariants")
@@ -1755,7 +1920,13 @@ def main(argv=None) -> int:
     if args.clean:
         return clean(Path(args.clean).expanduser().resolve())
     run = Run(args)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    def on_signal(signum, _frame):
+        STOP.set()
+        stop_children()
+        sys.exit(130 if signum == signal.SIGINT else 143)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
     atexit.register(run.t1.close)
     only = [s.strip().upper() for s in args.only.split(",")] if args.only else STAGES
     for s in only:
@@ -1763,6 +1934,8 @@ def main(argv=None) -> int:
             ap.error(f"unknown stage {s}")
     if args.from_stage:
         start = STAGES.index(args.from_stage)
+    elif args.only:
+        start = min(STAGES.index(s) for s in only)
     else:  # resume: first stage whose file is missing
         start = next((i for i, s in enumerate(STAGES) if s in only and not run.path(s).exists()), len(STAGES))
         if start == len(STAGES):
