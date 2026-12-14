@@ -1,0 +1,40 @@
+# local-review project config. Copy to projects/<repo folder name>.toml in the skill
+# folder (kept out of git), or to .local-review.toml in the repo root.
+
+# Base ref; the review covers merge-base(base, head)..head. Default: the first of
+# origin/master, origin/main, master, main that exists.
+base = "origin/main"
+
+# Static checks, run in the head and base worktrees. A string, or a table with a parser:
+# "phpstan-json" (PHPStan --error-format=json) or "generic" (any path:line in the output).
+static = [
+  "./vendor/bin/phpstan analyse --no-progress --error-format=json",
+  # { name = "eslint", cmd = "npx eslint -f unix src", parser = "generic" },
+]
+
+# The whole suite. With {junit}, the JUnit XML gives the failing test names, so the report
+# lists the failures that are new in head.
+tests = "./vendor/bin/phpunit --log-junit {junit}"
+
+# One test, for investigators and reproduced scenarios: {name} and {file}.
+test_one = "./vendor/bin/phpunit --filter {name} {file}"
+
+# Files in the head tree read as project rules.
+rules = ["CLAUDE.md", "AGENTS.md"]
+
+max_tasks = 25
+
+# Untracked dependency folders copied into both worktrees (default: vendor and node_modules
+# when they exist). They are copied, not linked: a link would make the tools load the code of
+# the user's checkout.
+# link = ["vendor"]
+
+# Commands run in each worktree after the copy, e.g. to rebuild an autoloader that the
+# copied dependency folder built for the user's checkout. {repo} is the user's checkout.
+# setup = ["composer dump-autoload -q"]
+
+# timeout = 900          # seconds per static command
+# gpu_wait = 600         # seconds to wait for the GPU before T1 work goes to Opus
+# opus_budget_usd = 15.0 # whole run
+# opus_task_usd = 4.0    # one investigator
+# t2_allow = ["Bash(php -l:*)"]  # extra allowedTools rules for Opus investigators

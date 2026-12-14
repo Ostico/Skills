@@ -1,0 +1,14 @@
+# Copy to eval/cases.local.toml (git ignores it) and fill in real cases.
+# scripts/fetch_coderabbit.py OWNER/REPO PR --repo PATH prints a stub per pull request.
+
+[[case]]
+name = "pr-1"
+repo = "/path/to/local/clone"
+base = "<base sha>"
+head = "<the commit the reference reviewer reviewed>"
+golden = true          # the run must report every expect below
+
+[[case.expect]]
+id = "decision-moved-to-registration"
+file = "src/Router.ext"                       # optional: an evidence item cites this file
+match = ["registerHandler", "regist|callable"] # all must match the finding text, case-insensitive
