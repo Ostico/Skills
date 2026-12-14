@@ -90,6 +90,12 @@ configs, eval cases and run logs (`references/findings.local.md`) are git-ignore
 14. **Evidence is read from the commits.** The evidence check reads each cited file with
     `git show <sha>:<file>`, not from the worktree, so a file an investigator wrote or changed during
     the review cannot back its own finding. A quote must hold at least 8 characters and a word.
+15. **A security task in every run.** review-work drops its own security reviewer when local-review
+    runs, so S3 guarantees at least one task under the security lens: a planned one past the task
+    cap moves in, and when the planner made none, a sweep over the changed files is added
+    (`ensure_security_task`). The lens covers the security reviewer's checklist: injection, auth
+    bypass, secrets, crypto and transport, dependencies and lockfiles. A sweep returns one finding at
+    most, so a diff with several security problems shows the worst one.
 
 ## Build order (from design.md) and state
 

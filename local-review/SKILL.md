@@ -24,9 +24,9 @@ records the build decisions.
 local-review never posts to GitHub, never pushes, and never edits the user's checkout. It works in
 two git worktrees under the run folder.
 
-The `review-work` skill runs it as its Regressions dimension, next to its five reviewers: local-review
-traces behaviour changes between base and head, review-work checks the goal, runs the app and reviews
-quality, security and missed context.
+The `review-work` skill runs it as its Regressions dimension, in place of its security reviewer:
+local-review traces behaviour changes between base and head and always runs at least one security
+task; review-work checks the goal, runs the app and reviews quality and missed context.
 
 ## Run it
 
