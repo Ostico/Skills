@@ -32,6 +32,9 @@ Rules for the task list:
 - Cover each changed behavior that the cards mark as affecting callers. Prefer two sharp tasks on
   one risky change over one task each on trivial changes.
 - Skip what the static checks already report, and pure formatting.
+- Always plan at least one security task. When no change looks risky, make it a sweep: hypothesis
+  "the change adds a vulnerability under the security lens checklist", files the changed files that
+  handle input, output, auth, crypto, config or dependencies (manifests and lockfiles included).
 - Ids: t01, t02, ...
 
 `notes`: one or two sentences on what you left out and why.

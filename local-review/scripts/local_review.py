@@ -1230,11 +1230,41 @@ def stage_s3(run: Run) -> None:
             run.log(f"S3: {t['id']} lens {t['lens']} is T2 only; tier set to T2")
             t["tier"] = "T2"
     run_now, dropped = tasks[:cap], tasks[cap:]
+    ensure_security_task(run, run_now, dropped, cap)
     for t in dropped:
         run.limit("S3", "task-cap", f"{t['id']} not run: {t['hypothesis'][:120]}", f"max_tasks {cap}")
     write_json(run.path("S3"), {"tasks": run_now, "not_run": dropped, "notes": res.get("notes", "")})
     tiers = {k: sum(1 for t in run_now if t["tier"] == k) for k in ("T1", "T2")}
     run.log(f"S3: {len(run_now)} tasks (T1 {tiers['T1']}, T2 {tiers['T2']}), {len(dropped)} over the cap")
+
+
+def ensure_security_task(run: Run, run_now: list, dropped: list, cap: int) -> None:
+    """Every run has at least one security task: review-work relies on it in place of its own
+    security reviewer. A planned one past the cap moves in; with none, a sweep over the changed
+    files is added. Either way it takes the place of the lowest-priority task."""
+    if any(t["lens"] == "security" for t in run_now):
+        return
+    sec = next((t for t in dropped if t["lens"] == "security"), None)
+    how = "moved under the cap"
+    if sec:
+        dropped.remove(sec)
+    else:
+        how = "added as a sweep"
+        changed = [f["new"] or f["old"] for f in parse_diff((run.dir / "diff.patch").read_text())]
+        ids = {t["id"] for t in run_now + dropped}
+        sec = {"id": next(f"tsec{i or ''}" for i in range(100) if f"tsec{i or ''}" not in ids),
+               "lens": "security", "tier": "T2", "priority": 0, "files": changed[:40],
+               "hypothesis": "The change adds a vulnerability under the security lens checklist "
+                             "(injection, auth bypass, secrets, crypto and transport, dependencies).",
+               "evidence_needed": "An attacker-controlled input or a shipped secret or setting, traced "
+                                  "through the changed lines on head and compared with base."}
+        if len(changed) > 40:
+            run.limit("S3", "security-sweep", "security sweep covers the first 40 changed files",
+                      f"{len(changed)} files changed")
+    if len(run_now) >= cap and run_now:
+        dropped.insert(0, run_now.pop())
+    run_now.insert(0, sec)
+    run.log(f"S3: {sec['id']} security task {how}")
 
 
 # ----------------------------------------------------------------------------- S4 investigators
