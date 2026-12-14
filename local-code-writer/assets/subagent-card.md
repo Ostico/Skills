@@ -10,8 +10,9 @@ Read SKILL.md only when this card does not answer a question.
    `bash ~/.claude/skills/local-code-writer/scripts/run_green.sh --iterate 5 --brief <brief> --write <source> --read <plan section> --read <tests> --read <imports>
    --fix-cmd '<prettier + eslint --fix on the sources>' --test-cmd '<group tests + tsc + eslint, coverage off>'
    --test-dir <dir>`
-   Default backend: qwen4-35B-A3B on Ollama (no --backend/--model/--num-ctx/--sampling/--edit-format needed). For another one add
-   `--backend <ollama|openai> --model <model> --num-ctx <ctx>`. The test-cmd must write nothing inside the repo. Never stop a run; never edit the repo while it runs.
+   Default backend: qwen4-35B-A3B on Splash (no --backend/--model/--num-ctx/--sampling/--edit-format needed; Ollama fallback:
+   `--backend ollama --model qwen4-35b-a3b-abl-ud:q4_k_xl`). For another one add
+   `--backend <splash|ollama|openai> --model <model> --num-ctx <ctx>`. The test-cmd must write nothing inside the repo. Never stop a run; never edit the repo while it runs.
 4. Read `OUT/report.md` and `OUT/code.diff` only. Then run the group's tests, tsc and lint yourself. Fix small issues;
    a large failure (several files, wrong logic): stop and report it, do not rewrite.
 5. Append one dated entry to `references/findings.local.md` (brief lines, time, tokens, iterate replies, cap reached, fixes).

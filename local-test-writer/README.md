@@ -4,7 +4,7 @@ A local model writes the failing tests of a planned task (the RED step), before 
 exists. Claude writes the brief, runs the model inside a guard and reviews the tests before
 they count.
 
-The model runs on Ollama (qwen4-35B-A3B, the default), mlx_vlm or ds4 (a local model server),
+The model runs on Splash (qwen4-35B-A3B, the default), Ollama, mlx_vlm or ds4 (local model servers),
 through aider or pi (coding agents).
 The guard undoes every edit outside the run's test files, and flags placeholder tests such as
 a test that always passes.
@@ -12,7 +12,7 @@ a test that always passes.
 ## How to use it
 
 Ask Claude for the RED step of a planned task, or to let a local model write the tests. A run
-takes the GPU and 20 to 48 GB of memory (about 35 to 38 GB with the default), so it waits for its turn: it queues behind other runs
+takes the GPU and 20 to 48 GB of memory (about 26 to 30 GB with the default), so it waits for its turn: it queues behind other runs
 and other programs that use the GPU, and starts by itself when the GPU is free. While a run
 works, follow it with `lmw-log`, one command for both skills:
 
@@ -54,6 +54,8 @@ when the other is not installed. These files are shared, in `scripts/`:
 - `aider_entry.py`: starts aider so it never asks to add a file to the chat;
 - `ds4_server.sh`: starts, stops and checks the local ds4 model server;
 - `mlx_server.sh`: starts, stops and checks the local mlx_vlm server (`--backend mlx`);
+- `splash_server.sh`: starts, stops and checks the local Splash server (`--backend splash`, the
+  default);
 - `follow_run.sh`: follows the run that holds the GPU, else the latest run of either skill
   (`lmw-log`);
 - `gpu_turn.sh`: queues the runs of both skills for the GPU and waits until it is free;
@@ -94,7 +96,7 @@ script prints their diff under `runners (they differ by design; compare by hand)
 counts it as drift. A fix to the part they have in common (the guard, the watcher, the brief
 check, the report) goes into both by hand.
 
-`ds4_server.sh` and `mlx_server.sh` take the state folder from the name of the skill folder they sit in:
+`ds4_server.sh`, `mlx_server.sh` and `splash_server.sh` take the state folder from the name of the skill folder they sit in:
 `~/.local/state/local-test-writer` or `~/.local/state/local-code-writer`, so the same file works
 in both skills. `follow_run.sh` (the `lmw-log` command) reads both folders and follows the run
 that started last. `LTW_STATE_DIR` sets one folder for either script.

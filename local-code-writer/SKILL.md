@@ -1,6 +1,6 @@
 ---
 name: local-code-writer
-description: "Hand the GREEN step of a planned task to a local reasoning model (qwen4-35B-A3B on Ollama by default, or inkling-2-mini on Ollama, or an MLX model on mlx_vlm, or ds4, driven by aider): the model writes the production code that turns the task's failing tests green, one small group of source files per run, inside a guard that keeps the tests read-only and undoes any edit outside the given files; Claude checks the plan's test coverage before and reviews each run after. Use when the RED tests of a planned task exist and the code is still to write, when asked to let a local or free model write production code, or to offload coding from Claude to Ollama, mlx_vlm or ds4. Not for writing tests, not for planning a task, and not for running the project's existing suite."
+description: "Hand the GREEN step of a planned task to a local reasoning model (qwen4-35B-A3B on Splash by default, or on Ollama, or inkling-2-mini on Ollama, or an MLX model on mlx_vlm, or ds4, driven by aider): the model writes the production code that turns the task's failing tests green, one small group of source files per run, inside a guard that keeps the tests read-only and undoes any edit outside the given files; Claude checks the plan's test coverage before and reviews each run after. Use when the RED tests of a planned task exist and the code is still to write, when asked to let a local or free model write production code, or to offload coding from Claude to Splash, Ollama, mlx_vlm or ds4. Not for writing tests, not for planning a task, and not for running the project's existing suite."
 ---
 
 # Local code writer
@@ -13,8 +13,8 @@ they cost GPU time only.
 
 Terms:
 - RED tests: the failing tests of a task, written before the code exists.
-- reasoner: the local model with thinking on. The default is `qwen4-35B-A3B` on Ollama; the
-  alternatives are `inkling-2-mini` on Ollama, an MLX model on mlx_vlm (a local
+- reasoner: the local model with thinking on. The default is `qwen4-35B-A3B` on Splash; the
+  alternatives are the same model on Ollama, `inkling-2-mini` on Ollama, an MLX model on mlx_vlm (a local
   OpenAI-compatible server for MLX models) and `qwen3.8-flash-next-reasoner` on the ds4 server.
 - runner: `scripts/run_green.sh`. It runs aider (a coding agent) once, inside a guard. The
   guard undoes every edit outside the `--write` files and fails the run (exit 3) when the model
@@ -39,28 +39,40 @@ Follow the local model while it runs:
   tail -f ~/.local/state/local-code-writer/current/run.log
 ```
 
-When `command -v lmw-log` finds nothing, add the line that installs it (Step 1). With mlx or
-ds4, add the server's log too: the runner prints its path on the `mlx log:` or `ds4 log:` line,
-or `bash ~/.claude/skills/local-code-writer/scripts/mlx_server.sh log` (`ds4_server.sh log`)
-finds it, whichever skill started the server. Its speed lines are only there.
+When `command -v lmw-log` finds nothing, add the line that installs it (Step 1). With splash,
+mlx or ds4, add the server's log too: the runner prints its path on the `Splash log:`, `mlx log:`
+or `ds4 log:` line, or `bash ~/.claude/skills/local-code-writer/scripts/mlx_server.sh log`
+(`splash_server.sh log`, `ds4_server.sh log`) finds it, whichever skill started the server. The
+speed lines are only there (Splash: one `Done` line per request, with TTFT and tokens per second).
 
 ## Step 1: Prerequisites (once per machine)
 
-Three backends; say which one a run uses:
-- **Ollama with `qwen4-35B-A3B`** (the default: backend, model, window, thinking, sampling and
-  edit format need no flag): `qwen4-35b-a3b-abl-ud:q4_k_xl`, an abliterated build of Unsloth's
-  dynamic UD-Q4_K_XL GGUF (34 GB), mixture-of-experts with 3B active parameters. The runner
-  sends `--think true`, num_ctx 262144, temperature 1.0, top_p 0.95, top_k 20, min_p 0, and
-  aider's whole edit format: asked for SEARCH/REPLACE blocks, qwen4 wrote new files whole and
-  aider applied nothing (a model whose name holds `qwen4` gets whole, the others diff;
-  `--edit-format` overrides it). Measured on the 64 GB Mac: generation 57 tokens per second at
-  a 1.4k-token prompt, 52 at 64k, 42.6 at 250k; prefill about 820 to 1090 tokens per second;
-  34.6 GB resident at 64k, 38 GB at 250k. An MLX 4-bit build of the same model on mlx_vlm fell
-  to 35.7 and 15.5 tokens per second and peaked at 47 GB. Not yet measured on the benchmark
-  GREEN tasks: record its first runs in `findings.local.md`, and fall back to inkling when its
-  code needs more fixing than inkling's did. To create it once, see local-test-writer's Step 2
-  (Ollama): two GGUF shards, a Modelfile with `RENDERER qwen4` and `PARSER qwen4`, then
-  `ollama create`.
+Four backends (Splash, Ollama, ds4, mlx_vlm); say which one a run uses. With no `--backend`, the
+runner picks splash when `--model` is not given or names a `.gguf` file, and ollama when it names
+a model:
+- **Splash with `qwen4-35B-A3B`** (the default: backend, model, window, thinking, sampling and
+  edit format need no flag): an abliterated build of Unsloth's dynamic UD-Q4_K_XL GGUF (34 GB, two
+  shards), mixture-of-experts with 3B active parameters, served by Splash 1.7.7 (`splash serve`)
+  with speculative decoding through a DFlash2 draft model: the replies are the target model's,
+  only faster. The draft was trained on the original qwen4, not on the abliterated weights, and
+  the target accepted 28 to 36% of its proposals. The runner sends num_ctx 262144 (the server's
+  window), temperature 1.0, top_p 0.95, top_k 20, min_p 0 and aider's whole edit format: asked
+  for SEARCH/REPLACE blocks, qwen4 wrote new files whole and aider applied nothing (a model whose
+  name holds `qwen4` gets whole, the others diff; `--edit-format` overrides it). Thinking is the
+  model's, on for qwen4, so the runner refuses `--think`. Measured on the 64 GB Mac (M5 Pro):
+  decode 128 tokens per second at a 1.4k-token prompt and 106 at 250k, against 57 and 43 on
+  Ollama; 26 GB resident, 30 GB at 250k (table in the Splash section below). Not yet measured on
+  the benchmark GREEN tasks (a RED and GREEN bench run is pending): record its first runs in
+  `findings.local.md`, and fall back to the same model on Ollama, or to inkling, when its code
+  needs more fixing than inkling's did.
+- **Ollama with `qwen4-35B-A3B`** (the fallback: `--backend ollama --model
+  qwen4-35b-a3b-abl-ud:q4_k_xl`): the same GGUF, at about half the speed of Splash and 8 GB more
+  memory. The runner sends `--think true`, num_ctx 262144, the same sampling and the whole edit
+  format. Measured on the 64 GB Mac: generation 57 tokens per second at a 1.4k-token prompt, 52
+  at 64k, 42.6 at 250k; prefill about 820 to 1090 tokens per second; 34.6 GB resident at 64k,
+  38 GB at 250k. An MLX 4-bit build of the same model on mlx_vlm fell to 35.7 and 15.5 tokens per
+  second and peaked at 47 GB. To create it once, see local-test-writer's Step 2 (Ollama): two
+  GGUF shards, a Modelfile with `RENDERER qwen4` and `PARSER qwen4`, then `ollama create`.
 - **Ollama with `inkling-2-mini`** (the alternative): MLX, 20 GB, a mixture-of-experts model that
   reasons inside its own layers, so its thinking cannot be turned off. On three benchmark GREEN
   tasks it turned 7 of 7 and 18 of 18 tests green on the small and the medium one with
@@ -111,7 +123,56 @@ refuses while a ds4-server runs, while Ollama holds a model of 2 GB or more (unl
 - The server's log: one file per start in `~/.mlx-server/logs/` (`MLX_LOG_DIR`),
   `current.log` links to the newest; old files stay until removed by hand.
 
-Ollama (the default):
+
+Splash (the default; `--backend splash`), once per machine:
+
+```bash
+brew install incoai/tap/splash        # tested with 1.7.7; re-measure after an upgrade
+hf download SC117/Qwen4-35B-A3B-abliterated-UD-GGUF --include "UD-Q4_K_XL/*.gguf" \
+  --local-dir ~/models/gguf/qwen4-35B-A3B-abl-ud
+mv ~/models/gguf/qwen4-35B-A3B-abl-ud/UD-Q4_K_XL/*.gguf ~/models/gguf/qwen4-35B-A3B-abl-ud/
+D=~/models/drafts/Qwen4-35B-A3B-Dflash2; mkdir -p $D
+for f in config.json model.safetensors; do
+  curl -fL -o $D/$f https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/$f
+done   # `hf download` of this repo hung on the test Mac
+bash ~/.claude/skills/local-code-writer/scripts/splash_server.sh up   # status, down, log
+```
+
+The runner starts and stops the server itself, once it has its GPU turn; `splash_server.sh`
+(`up`, `down`, `status`, `model`, `name`, `check`, `log`) does it by hand, from anywhere.
+- `up` starts `splash serve` with the GGUF and the draft model on port 8001 (`SPLASH_PORT`; ds4
+  owns 8000), logs to `~/.splash-server/logs/` and waits until the model is served. Environment:
+  `SPLASH_MODEL_DIR` (the GGUF, the first shard of a split one; default
+  `~/models/gguf/qwen4-35B-A3B-abl-ud/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf`),
+  `SPLASH_DRAFT` (default `~/models/drafts/Qwen4-35B-A3B-Dflash2` for a qwen4-35B-A3B model,
+  none for another), `SPLASH_CTX` (the window, default 262144) and `SPLASH_MAX_CACHE_DISK`.
+- The runner stops the server at exit unless `--keep-server`. A server already answering with
+  the model is used and left running; its window must equal `--num-ctx` (default 262144). One
+  serving another model stops the run (exit 2). `--model` is the GGUF file; the run talks to
+  the server as `openai/local/<name>`.
+- Missing model or draft files: the runner exits 2 before the GPU wait and prints the commands
+  that fetch them; `splash_server.sh check` does the same alone.
+- Thinking is the model's: the runner refuses `--think`. A qwen4 model gets temperature 1.0,
+  top_p 0.95, top_k 20, min_p 0; another model on Splash gets Splash's published default for its
+  family (no temperature is sent). `--sampling` replaces both.
+- Splash's `--idle-release` (default 10 minutes) frees the weights while the server is idle; the
+  next request pays a reload of about 20 s. Its SSD KV cache takes up to 32 GiB by default;
+  `SPLASH_MAX_CACHE_DISK` caps it.
+- Splash refuses a `thinking.key` that is a symbolic link: keep it a plain file or a hard link.
+- The Ollama import of the same GGUF can share the files on disk through hard links (one copy,
+  about 36 GB). A fresh `ollama create` writes new blobs, so hard-link again after it.
+- Speed and memory, the same GGUF on both backends, M5 Pro 64 GB, 2026-12 (tokens per second):
+
+  | Prompt tokens | Prefill Splash / Ollama | Decode Splash / Ollama | Memory Splash / Ollama |
+  |---:|---:|---:|---:|
+  | 1.4k | 2647 / 1090 | 128.5 / 57.1 | 26 GB / n/a |
+  | 64k | 2360 / 961 | 103.8 / 52.0 | 26 GB / 34.6 GiB |
+  | 250k | 2154 / 818 | 106.4 / 42.6 | 30 GB / 38.1 GiB |
+
+  The draft accepted 28 to 36% of its proposals. Not yet measured on a benchmark task.
+
+Ollama (the fallback for qwen4, and the home of inkling):
+
 - `OLLAMA_NUM_PARALLEL=1` in Ollama's server environment (the KV cache multiplies by it);
   Ollama.app reads it only at start.
 - For inkling, a variant that pins the window, sharing the base weights (the default qwen4
@@ -169,14 +230,14 @@ error, and aider exits 0 either way. A reply that runs out of room stops with no
 aider applies none of its edits. The runner reports both as findings. Keep the brief and the `--read` files well under
 the window: the reasoner's thinking needs room.
 
-A run takes the GPU (about 20 GB with inkling, 35 to 38 GB with qwen4, 48 GB with ds4), often
-for 10 to 45 minutes. No two of an mlx_vlm server, a ds4 server and a loaded Ollama model fit
+A run takes the GPU (about 20 GB with inkling, 26 to 30 GB with qwen4 on Splash, 35 to 38 GB on Ollama, 48 GB with ds4), often
+for 10 to 45 minutes. No two of a Splash server, an mlx_vlm server, a ds4 server and a loaded Ollama model fit
 together. The runner takes its turn on the GPU by itself (`scripts/gpu_turn.sh`), with no one
-to ask. It queues behind the other runs of both skills, then waits while a ds4 or mlx_vlm
-server starts, loads its model or answers another client. An mlx or ds4 run also waits while
+to ask. It queues behind the other runs of both skills, then waits while a ds4, mlx_vlm or Splash
+server starts, loads its model or answers another client. A splash, mlx or ds4 run also waits while
 Ollama holds a model of 2 GB or more; Ollama unloads such a model after its keep-alive (5
 minutes by default). A run stops an idle server of another backend, which never unloads by
-itself: an mlx run an idle ds4 server, a ds4 run an idle mlx_vlm server, an Ollama run either. The
+itself: an mlx run an idle ds4 or Splash server, a ds4 run an idle mlx_vlm or Splash server, a Splash run an idle ds4 or mlx_vlm server, an Ollama run any of them. The
 run starts the moment the GPU is free. While it waits, its stage reads
 `waiting for the GPU: <reason>`; `bash scripts/gpu_turn.sh status` shows the queue and what
 holds the GPU. A model Ollama keeps with no expiry (`ollama ps` says `Forever`) keeps the run
@@ -291,19 +352,20 @@ run, or the group's tests fail on the fake.
 ### 5.2 Wait for the GPU
 
 No go to ask: start the run of 5.3 as soon as the brief is ready. The runner waits for its turn
-on the GPU and starts the model by itself (Step 1). Tell the user the backend (mlx, Ollama or ds4),
+on the GPU and starts the model by itself (Step 1). Tell the user the backend (Splash, mlx, Ollama or ds4),
 the model, the window and the group. A run that waits shows the reason in its stage; it is no
 failure, so leave it waiting.
 
 ### 5.3 Run the reasoner once
 
 ```bash
-# qwen4-35B-A3B on Ollama (the default: backend, model, window, thinking, sampling and edit
+# qwen4-35B-A3B on Splash (the default: backend, model, window, thinking, sampling and edit
 # format need no flag)
 bash ~/.claude/skills/local-code-writer/scripts/run_green.sh \
   --brief <brief.md> --write <source file> [--write ...] --read <path> [--read ...] \
   --fix-cmd '<formatter and lint --fix on the source files>' \
   --test-cmd '<command that runs this group's tests>' --test-dir <dir>
+# qwen4 on Ollama (the fallback): --backend ollama --model qwen4-35b-a3b-abl-ud:q4_k_xl
 # inkling: --backend ollama --model inkling-2-mini-256k --num-ctx 262144
 #      --sampling 'temperature=1 top_p=1 top_k=0 min_p=0 repeat_penalty=1'
 # ds4: --backend openai --ds4-dir <ds4 checkout> --model qwen3.8-flash-next-reasoner
@@ -375,8 +437,8 @@ options: a fixed brief may well give a good local run.
 Then only the size of the fix decides. Estimate:
 - the fix: the failing tests and their cause, the files and the lines to change;
 - the local retry: a narrow brief (only the failing tests and the files to change) and its run
-  time. Time = expected received tokens / the model's speed: about 50 per second for qwen4
-  on Ollama, 40 for inkling, 18 for ds4 (a report's tokens and time give it). Received tokens are about 10
+  time. Time = expected received tokens / the model's speed: about 100 per second for qwen4
+  on Splash, 50 on Ollama, 40 for inkling, 18 for ds4 (a report's tokens and time give it). Received tokens are about 10
   times the tokens of the code, since most of them are thinking. Example: 50 lines of code are
   about 500 tokens, so about 5,000 received tokens, about 2 minutes with inkling and 5 with
   ds4;
@@ -429,7 +491,7 @@ The run report, in this form:
 Status: <GREEN | GREEN AFTER FIXES | NOT GREEN>
 ## Local code run: <task>, group <n> of <total>
 Follow: lmw-log | log: <OUT>/run.log
-Model <name> on <Ollama | mlx_vlm | ds4>, <seconds> s, tokens <sent> sent / <received> received
+Model <name> on <Splash | Ollama | mlx_vlm | ds4>, <seconds> s, tokens <sent> sent / <received> received
 Files: <each --write file, with lines added and removed>
 Runner findings: <none, or each line of report.md's Findings, with how you fixed it>
 Tests: <passing>/<total> of this group; type check <ok | errors>; lint <ok | errors>
