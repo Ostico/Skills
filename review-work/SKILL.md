@@ -130,7 +130,16 @@ tests on both trees, and its investigators may write and run a new test: when th
 from someone you do not trust, or the user cares about the spend, ask once before you start it.
 
 Copy REPO, HEAD_SHA and LR_RUN as literal values into your notes: shell variables do not survive
-between Bash calls. Then start it with the Bash tool and `run_in_background`, literal paths only:
+between Bash calls.
+
+When the conversation holds anything that bears on regressions and is not in the diff, write it
+with the Write tool to `<LR_RUN>/review-work-hints.md`: findings of earlier review rounds, a
+suspicion the user voiced, what a dependency does to its input before the changed code relies on
+it. Write facts and leads, not verdicts: local-review plans a task for each lead and tests it.
+Leave the file and `--hints` out when you have nothing beyond the diff.
+
+Then start it with the Bash tool and `run_in_background`, literal paths only. Add
+`--hints <LR_RUN>/review-work-hints.md` only when you wrote that file: a missing file stops the run.
 
 ```bash
 python3 "$HOME/.claude/skills/local-review/scripts/local_review.py" --repo <REPO> \
@@ -742,7 +751,9 @@ script's `passed` covers the agents only; the verdict is Phase 3's, with Regress
 **Reading the regression pass.** When its command ends, note its exit code and read
 `<LR_RUN>/verdicts.json`: `kept` holds the findings the judge kept, each with `verdict.severity`
 (`blocking`, `important`, `minor`, `nit`, `intended`), a `title`, a `scenario` and `evidence` items
-(`tree` is `head` or `base`, `file` is relative to the repository root). `<LR_RUN>/report.md` is
+(`tree` is `head` or `base`, `file` is relative to the repository root). `rejected` holds the
+findings the judge turned down, each with `verdict.reason`; `dropped` holds the ones the evidence
+check removed before the judge saw them, each as `{finding, reason}`. `<LR_RUN>/report.md` is
 the readable report; its "Tasks not run" and "Limits hit" sections list what it did not cover;
 `<LR_RUN>/cost.json` key `opus_usd` is what it spent. `<LR_RUN>/run.log` says "nothing to review"
 when the base already holds the head.
@@ -754,6 +765,13 @@ of BASE and HEAD). Then, whatever the outcome, remove the worktrees:
 `python3 "$HOME/.claude/skills/local-review/scripts/local_review.py" --clean <LR_RUN>`.
 
 Gate on `verdicts.json` first, then on the exit code. `nit`, `intended` and `minor` never gate.
+
+A dropped finding is not a pass: the check removes a finding whose citations it cannot match,
+which also happens to a correct finding with one bad quote. Read each `dropped` title and reason.
+When the scenario touches what the change does and you can confirm it from the commit, treat it as
+a kept finding at the severity you judge; when you cannot settle it, list it as unconfirmed and the
+dimension is INCOMPLETE. Always list the `dropped` and `rejected` titles in the final report, under
+the Regressions row, next to the kept ones.
 
 | local-review result | Regressions verdict |
 |---|---|
@@ -794,7 +812,7 @@ Compile the final report in this format:
 | 3 | Code Quality | Oracle | PASS/FAIL | HIGH/MED/LOW |
 | 4 | Security (fallback) | Oracle | PASS/FAIL, or "covered by Regressions" | Severity |
 | 5 | Context Mining | Sysiphus Junior | PASS/FAIL | HIGH/MED/LOW |
-| 6 | Regressions | local-review | PASS/FAIL/INCOMPLETE/NOT RUN | kept findings by severity, USD spent |
+| 6 | Regressions | local-review | PASS/FAIL/INCOMPLETE/NOT RUN | kept findings by severity, dropped and rejected counts, USD spent |
 
 ## Blocking Issues
 [Aggregated from all agents - deduplicated, prioritized]
