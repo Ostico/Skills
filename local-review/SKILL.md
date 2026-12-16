@@ -50,6 +50,13 @@ Options:
   runs one at a time and takes minutes, so a run takes most of an hour; use it when time does not
   matter. The default is `--t1 off`.
 - `--out FILE`: also write the report there.
+- `--hints FILE`: what you already know and want tested: an earlier review round, a suspicion,
+  how a dependency treats its input. The planner reads it as unverified claims and plans tasks for
+  them; it never reaches the judge. The text is kept in the run as `hints.md`, so `--from-stage S3`
+  without `--hints` reuses it. A `hints` key in the project config adds to it.
+- `--no-pr-comments`: do not read the PR's review comments. By default S0 reads review bodies,
+  inline comments and conversation comments (capped), so earlier rounds reach the planner. The eval
+  harness always passes it: those comments may be the reference answers.
 - `--clean DIR`: remove the worktrees of a run (they stay after a run, for `--from-stage`).
 
 The GPU (only with `--t1 auto`): before the first local call the run queues for the GPU turn (`gpu_turn.sh`, shared with
@@ -68,6 +75,12 @@ clones on macOS. They are never symlinked: PHP's `__DIR__` and Node's module res
 link back to the user's checkout, so the tests would run the user's code instead of the
 worktree's. When the copied folder was built for another version of the project (an autoloader
 from another `composer.json`), add a `setup` command that rebuilds it in each worktree.
+
+After `setup`, S0 also clones each copied folder to `$RUN/.deps/<tree>/`, outside both worktrees.
+Git has no copy of these files, so the evidence check reads a cited `vendor/` or `node_modules/`
+line from that snapshot: a bug whose cause sits in a dependency can be proved, and a file an
+investigator changed during the review still fails the check. The snapshot is made read-only;
+`--clean` removes it. Off macOS there is no clone, so each folder is copied in full four times.
 
 ## Read the report
 

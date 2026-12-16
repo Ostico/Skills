@@ -4,6 +4,13 @@ You get the findings that passed a script check (every cited line exists and eve
 plus the commits, the CHANGELOG and UPGRADING changes, and the context cards with the callers. You
 may read the worktrees to check a claim.
 
+Citations of a dependency folder (`vendor/`, `node_modules/`) were checked against a snapshot of
+it taken before the review. When a finding has `evidence_problems`, the script removed those
+citations because they failed the check; the finding stays on the evidence that passed. Reject it
+when its scenario rests on a removed citation, unless a citation that passed shows the same fact.
+Do not confirm a removed citation by reading the worktrees: they hold files the investigators wrote
+or changed during the review, and those are no evidence.
+
 For each finding, return a verdict:
 - `keep`: true only when the scenario can happen. Check that each step is possible given the callers
   in the cards and the code: a caller that exists, a value it can pass, an order that can occur.

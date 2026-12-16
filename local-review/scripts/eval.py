@@ -3,7 +3,7 @@
 
 Usage:
   eval.py run [--cases FILE] [--only NAME[,NAME]] [--t1 auto|off] [--max-tasks N]
-              [--opus-budget-usd USD]
+              [--opus-budget-usd USD] [--no-hints]
   eval.py score RESULT.json
 
 `run` reviews each case (a repo, a base and a head, plus the findings a reference reviewer made)
@@ -21,6 +21,7 @@ eval/cases.example.toml):
   base = "<sha>"
   head = "<sha>"
   golden = true                 # optional: the run must find every expect
+  hints = "text"                # optional: passed as --hints (skip with --no-hints)
   [[case.expect]]
   id = "short-id"
   file = "src/Some/File.ext"    # optional: an evidence item must cite this file
@@ -62,11 +63,18 @@ def matches(exp: dict, f: dict) -> bool:
 def run_case(case: dict, args, stamp: str) -> dict:
     run_dir = RESULTS / stamp / case["name"]
     cmd = [sys.executable, str(LR), "--repo", case["repo"], "--base", case["base"], "--head",
-           case["head"], "--run", str(run_dir), "--t1", args.t1]
+           case["head"], "--run", str(run_dir), "--t1", args.t1,
+           # The PR's review comments may hold the reference reviewer's findings: never read them.
+           "--no-pr-comments"]
     if args.max_tasks:
         cmd += ["--max-tasks", str(args.max_tasks)]
     if args.opus_budget_usd:
         cmd += ["--opus-budget-usd", str(args.opus_budget_usd)]
+    hinted = bool(case.get("hints")) and not args.no_hints
+    if hinted:
+        hints = RESULTS / stamp / f"{case['name']}.hints.md"
+        hints.write_text(case["hints"].strip() + "\n")
+        cmd += ["--hints", str(hints)]
     print(f"== {case['name']}: {' '.join(cmd)}", file=sys.stderr, flush=True)
     p = subprocess.run(cmd)
     v = json.loads((run_dir / "verdicts.json").read_text()) if (run_dir / "verdicts.json").exists() else {}
@@ -81,7 +89,7 @@ def run_case(case: dict, args, stamp: str) -> dict:
         exp_res.append({"id": exp["id"], "found_by": hit, "seen_not_kept": seen if not hit else None})
     n = len(exp_res)
     return {
-        "name": case["name"], "golden": case.get("golden", False), "exit": p.returncode,
+        "name": case["name"], "golden": case.get("golden", False), "exit": p.returncode, "hints": hinted,
         "run": str(run_dir), "expects": exp_res,
         "recall": (sum(1 for e in exp_res if e["found_by"]) / n) if n else None,
         "kept": [{"task": f["task"], "severity": f["verdict"]["severity"], "title": f["title"],
@@ -98,7 +106,7 @@ def render(results: list[dict]) -> str:
            "|---|---|---|---|---|---|---|---|"]
     for r in results:
         rec = "n/a" if r["recall"] is None else f"{r['recall']:.0%}"
-        out.append(f"| {r['name']}{' (golden)' if r['golden'] else ''} | {r['exit']} | {rec} | {len(r['kept'])} | "
+        out.append(f"| {r['name']}{' (golden)' if r['golden'] else ''}{' (hints)' if r.get('hints') else ''} | {r['exit']} | {rec} | {len(r['kept'])} | "
                    f"{r['opus_calls']} | {r['opus_usd']} | {r['local_tokens'][0]}/{r['local_tokens'][1]} | {r['wall_s']} |")
     out.append("")
     for r in results:
@@ -144,6 +152,7 @@ def main() -> int:
     r.add_argument("--t1", choices=["auto", "off"], default="off")
     r.add_argument("--max-tasks", type=int)
     r.add_argument("--opus-budget-usd", type=float)
+    r.add_argument("--no-hints", action="store_true", help="ignore the cases' hints")
     s = sub.add_parser("score")
     s.add_argument("result")
     args = ap.parse_args()
