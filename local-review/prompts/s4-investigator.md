@@ -24,7 +24,9 @@ Your answer is a Finding:
   on head). `null` for no-issue.
 - `evidence`: each item names the tree (`base` or `head`), the file relative to the worktree root,
   the line, and a `quote`: the exact text of that line, copied from the file (a script checks it).
-  At least one item for a finding.
+  At least one item for a finding, and at least one in a file the change touches. A line in a
+  dependency folder (`vendor/`, `node_modules/`) is valid evidence: cite it when the bug depends on
+  what that code does.
 - `repro_test`: `{"file", "name", "expect"}` or `null`.
 - `suggested_fix`: one to three sentences, or `null`.
 

@@ -41,9 +41,12 @@ Each stage reads and writes JSON files under a run directory, so a run can resum
 
 1. Resolve `base` (default: `git merge-base HEAD origin/master`) and `head` (default: `HEAD`).
 2. Create two read-only git worktrees under `$RUN/base` and `$RUN/head`. Never touch the user's checkout.
-3. Collect: the diff, the commit messages, the PR body and linked issues when `gh` finds a PR, the repo's
-   `CLAUDE.md` / `AGENTS.md`, and an optional `.local-review.md` with project rules.
-4. Write `intake.json`.
+3. Copy the untracked dependency folders (`vendor`, `node_modules`) into both worktrees, run the `setup`
+   commands, then clone each copied folder to `$RUN/.deps/<tree>/`: the snapshot the evidence check reads.
+4. Collect: the diff, the commit messages, the PR body, linked issues and earlier review comments when `gh`
+   finds a PR, the repo's `CLAUDE.md` / `AGENTS.md`, and an optional `.local-review.md` with project rules.
+   Reviewer hints (`--hints FILE`, or `hints` in the config) go to `$RUN/hints.md`.
+5. Write `intake.json`.
 
 ### S1 Static tools (T0)
 
@@ -65,7 +68,8 @@ diff touches. Write `cards.json`.
 
 ### S3 Planner (T2)
 
-Input: the diff, the cards, `static.json`, the commit messages, the project rules. Output: a task list, at
+Input: the diff, the cards, `static.json`, the commit messages, the PR text and earlier review comments,
+the reviewer hints, the project rules. Output: a task list, at
 most 25 tasks (configurable). Each task names one lens, one hypothesis and the evidence that would prove or
 refute it. The planner also picks the tier of each task, following "Routing rules". Tasks beyond the cap are
 listed in the report as not run.
@@ -84,9 +88,15 @@ Escalation: a T1 task goes to T2 once when any of these hold:
 
 ### S5 Judge (T0 then T2)
 
-1. T0 evidence check: every cited `file:line` exists in the named worktree, and every quoted snippet matches
-   the file. A reproduced test must fail on head and pass on base, or the reverse when it says so. Findings that
-   fail drop out here, or go back once to S4 per the escalation rule.
+1. T0 evidence check: every cited `file:line` exists in the named commit, and every quoted snippet matches
+   it. A file in a copied dependency folder is read from the S0 snapshot instead, since git has no copy; a
+   file written or changed during the review never counts. When some citations fail, the check removes them
+   and keeps the finding if a citation that passed is in a changed file; the judge sees the removed ones as
+   `evidence_problems`. A reproduced test must fail on head and pass on base, or the reverse when it says so.
+   A finding that still fails goes back to S4 on Opus once, whatever model wrote it. A lighter model's
+   finding goes back before any pruning, and keeps its pruned evidence if that second try cannot run. A
+   finding S4 already escalated for a failed check gets no second try: what pruning cannot save of it is
+   dropped. Dropped findings are listed in the report with the reason.
 2. T2 judge: merges duplicates, rejects findings that are only plausible, checks that the scenario can happen
    given the callers in the cards, and sets the severity (`blocking`, `important`, `minor`, `nit`). A change
    the commit message or CHANGELOG describes as intended is reported as `intended`, not as a bug.

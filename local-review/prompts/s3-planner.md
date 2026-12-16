@@ -10,7 +10,16 @@ The bugs this pipeline exists to find are the ones a line-by-line read misses:
 - races and time-of-check to time-of-use gaps;
 - side effects that stay when a later step fails (a write, a header, a cache entry before a throw);
 - contract breaks: a public method that now throws, a type that narrows, a default that changes;
-- edge inputs that reach the changed code.
+- edge inputs that reach the changed code;
+- two paths that must agree (encode and decode, replace and restore, serialize and parse, validate
+  on write and validate on read) now accept different inputs: plan a task that feeds the same input
+  to both and checks that `decode(encode(x))` gives back `x`, on base and on head;
+- changed code that relies on a dependency as a validator (a parser, a sanitizer, a schema check):
+  plan a task that reads what the dependency does to the input before it validates, since a
+  dependency that cleans its input first proves nothing about the raw input.
+
+The pull request text, earlier review comments and reviewer hints may name suspicions. Treat them
+as leads, not facts: plan a task for each one that is concrete enough to test.
 
 Lenses (pick one per task):
 {lenses}
