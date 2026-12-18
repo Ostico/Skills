@@ -47,14 +47,18 @@
 # 1.4k, 106 at 250k; 26 GB resident, 30 GB at 250k. Ollama on the same GGUF: prefill 1090 to
 # 818, decode 57 to 43, 35 to 38 GiB.
 # Environment: SPLASH_PORT (default 8001; ds4 owns 8000, Splash's own default), SPLASH_MODEL_DIR,
-# SPLASH_DRAFT, SPLASH_NAME (NAME; a leading local/ is kept once), SPLASH_CTX (the window in tokens, default 262144),
+# SPLASH_DRAFT, SPLASH_NAME (NAME; a leading local/ is kept once), SPLASH_CTX (the window in tokens, default 393216),
 # SPLASH_MAX_CACHE_DISK (Splash's --max-cache-disk; unset: Splash's default, up to 32 GiB of
 # SSD), SPLASH_LOG_DIR (LOG_DIR, default ~/.splash-server/logs), OLLAMA_HOST (default
 # 127.0.0.1:11434), LTW_STATE_DIR (default ~/.local/state/<skill>, <skill> being the folder
 # this skill is in).
 set -uo pipefail
 
-PORT=${SPLASH_PORT:-8001} CTX=${SPLASH_CTX:-262144}
+# CTX default 393216 (384k): a Claude Code session on this server compacts at 266000 tokens
+# (950000 x 28%); the compaction request is that history plus one turn plus a summary of up to
+# 32k, so the window needs about 340k. Higher: fewer refusals, more KV memory (about 11 KB per
+# token on qwen4, taken only as used). Lower: a session near 262144 can no longer compact.
+PORT=${SPLASH_PORT:-8001} CTX=${SPLASH_CTX:-393216}
 DEFAULT_MODEL=$HOME/models/gguf/qwen4-35B-A3B-abl-ud/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf
 DEFAULT_DRAFT=$HOME/models/drafts/Qwen4-35B-A3B-Dflash2
 # The state folder is named after the skill folder this file sits in (local-test-writer or

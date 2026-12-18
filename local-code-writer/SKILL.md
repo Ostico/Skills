@@ -55,7 +55,7 @@ a model:
   shards), mixture-of-experts with 3B active parameters, served by Splash 1.7.7 (`splash serve`)
   with speculative decoding through a DFlash2 draft model: the replies are the target model's,
   only faster. The draft was trained on the original qwen4, not on the abliterated weights, and
-  the target accepted 28 to 36% of its proposals. The runner sends num_ctx 262144 (the server's
+  the target accepted 28 to 36% of its proposals. The runner sends num_ctx 393216 (the server's
   window), temperature 1.0, top_p 0.95, top_k 20, min_p 0 and aider's whole edit format: asked
   for SEARCH/REPLACE blocks, qwen4 wrote new files whole and aider applied nothing (a model whose
   name holds `qwen4` gets whole, the others diff; `--edit-format` overrides it). Thinking is the
@@ -145,9 +145,9 @@ The runner starts and stops the server itself, once it has its GPU turn; `splash
   `SPLASH_MODEL_DIR` (the GGUF, the first shard of a split one; default
   `~/models/gguf/qwen4-35B-A3B-abl-ud/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf`),
   `SPLASH_DRAFT` (default `~/models/drafts/Qwen4-35B-A3B-Dflash2` for a qwen4-35B-A3B model,
-  none for another), `SPLASH_CTX` (the window, default 262144) and `SPLASH_MAX_CACHE_DISK`.
+  none for another), `SPLASH_CTX` (the window, default 393216) and `SPLASH_MAX_CACHE_DISK`.
 - The runner stops the server at exit unless `--keep-server`. A server already answering with
-  the model is used and left running; its window must equal `--num-ctx` (default 262144). One
+  the model is used and left running; its window must equal `--num-ctx` (default 393216). One
   serving another model stops the run (exit 2). `--model` is the GGUF file; the run talks to
   the server as `openai/local/<name>`.
 - Missing model or draft files: the runner exits 2 before the GPU wait and prints the commands

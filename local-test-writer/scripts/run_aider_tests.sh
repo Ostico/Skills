@@ -20,13 +20,13 @@
 # made relative; a path outside the repo stops the run, exit 2). With no --backend, the backend is
 # splash when --model is not given or names a .gguf file, ollama otherwise (a folder holding a
 # GGUF needs --backend splash). The default is
-# --backend splash with the qwen4-35B-A3B abliterated UD-Q4_K_XL GGUF (window 262144, thinking
+# --backend splash with the qwen4-35B-A3B abliterated UD-Q4_K_XL GGUF (window 393216, thinking
 # on, qwen4's sampling, whole edit format; see --backend splash).
 # --backend splash: NAME is the GGUF file (the first shard of a split one; default
 # $SPLASH_MODEL_DIR, else the one in ~/models/gguf that scripts/splash_server.sh names), served
 # by `splash serve` on 127.0.0.1:$SPLASH_PORT (default 8001) with its DFlash2 draft model
 # ($SPLASH_DRAFT; the replies are the model's, decoded about twice as fast as on Ollama) and a
-# window of --num-ctx (default 262144). The run talks to it as openai/local/<name>. When the
+# window of --num-ctx (default 393216). The run talks to it as openai/local/<name>. When the
 # server does not answer, the run starts it once it has its GPU turn and stops it when it ends
 # (--keep-server keeps it); a server already answering with that model is used and left
 # running (its window must equal --num-ctx), one serving another model stops the run (exit 2).
@@ -142,13 +142,13 @@ if [ -z "$BACKEND" ]; then
   BACKEND_NOTE=" (the default backend; pass --backend ollama for --think)"
 fi
 # The default model: qwen4-35B-A3B (an abliterated build of Unsloth's dynamic UD-Q4_K_XL GGUF)
-# on Splash, or the same GGUF imported into Ollama, with its 262144-token window and thinking
+# on Splash (393216-token window), or the same GGUF imported into Ollama (262144-token window), with thinking
 # on. --backend mlx has no default model (pass the folder, or set MLX_MODEL); its window
 # defaults to the server's 262144.
 # Splash: SPLASH_GGUF is the file (empty: splash_server.sh's default), MODEL the id it serves.
 SPLASH_GGUF=''
 if [ "$BACKEND" = splash ]; then
-  SPLASH_GGUF=${MODEL:-${SPLASH_MODEL_DIR:-}} NUM_CTX=${NUM_CTX:-262144}
+  SPLASH_GGUF=${MODEL:-${SPLASH_MODEL_DIR:-}} NUM_CTX=${NUM_CTX:-393216}
   # Absolute: the server starts later, from another folder.
   case $SPLASH_GGUF in "~/"*) SPLASH_GGUF=$HOME/${SPLASH_GGUF#"~/"} ;; esac
   if [ -d "$SPLASH_GGUF" ]; then SPLASH_GGUF=$(cd "$SPLASH_GGUF" && pwd)
