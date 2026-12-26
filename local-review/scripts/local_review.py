@@ -457,7 +457,12 @@ class T1:
         self.base_url = f"http://127.0.0.1:{os.environ.get('SPLASH_PORT', '8001')}"
         self.started_server = False
         self.took_gpu = False
+        # T1 is qwen4 with its own sampling (chat() below); splash_server.sh's default model is
+        # another one, so pin qwen4 and leave each request its reasoning effort.
         self.env = {**os.environ, "LTW_STATE_DIR": str(STATE)}
+        self.env.setdefault("SPLASH_MODEL_DIR", str(Path.home() / "models/gguf/qwen4-35B-A3B-abl-ud"
+                                                    / "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"))
+        self.env.setdefault("SPLASH_REASONING_EFFORT", "request")
 
     def available(self) -> bool:
         if self.state == "unknown":

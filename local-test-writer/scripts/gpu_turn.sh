@@ -8,8 +8,8 @@
 #        gpu_turn.sh pids
 #
 # The GPU fits one large model: an Ollama model of 2 GB or more (about 35 to 38 GiB with
-# qwen4-35B-A3B), an mlx_vlm server, a ds4 server (about 48 GiB) or a Splash server (about 26 to
-# 30 GB with qwen4-35B-A3B).
+# qwen4-35B-A3B), an mlx_vlm server, a ds4 server (about 48 GiB) or a Splash server (about 19 to
+# 21 GB with Muse Glimmer 1.5 30B, 25 to 33 GB with qwen4-35B-A3B).
 # take: queue the run, wait for its turn, wait until the GPU is free, and exit 0.
 #   Queue: one ticket per run in $QUEUE, named by its arrival time and PID (the runner's pid).
 #   The oldest ticket whose runner still lives has the turn. It stays until release, so the run

@@ -156,7 +156,9 @@ outcome on head) and cite `file:line`, or answer `no-issue`.
 - Server: Splash 1.7.7, OpenAI-compatible, `http://127.0.0.1:8001/v1`. Read the served model name from
   `/v1/models`; do not hard-code it.
 - The scripts below live in `LCW=/Volumes/Projects/tools/working_dir/Skills/local-code-writer/scripts`.
-- Start, stop and inspect: `bash $LCW/splash_server.sh up|status|down|name|log`.
+- Start, stop and inspect: `bash $LCW/splash_server.sh up|status|down|name|log`. The script's default
+  model is Muse Glimmer 1.5 30B, so T1 sets `SPLASH_MODEL_DIR` to the qwen4 GGUF and
+  `SPLASH_REASONING_EFFORT=request` (each request keeps its own effort).
 - GPU turn: `bash $LCW/gpu_turn.sh take --for splash --pid <pid>` before the first local call,
   `bash $LCW/gpu_turn.sh release --pid <pid>` at the end of the run. Only one large local model fits on the GPU.
 - Window 262144 tokens. Thinking is always on, so leave room for it: keep prompts under about 150k tokens.

@@ -4,7 +4,7 @@ A local model writes the failing tests of a planned task (the RED step), before 
 exists. Claude writes the brief, runs the model inside a guard and reviews the tests before
 they count.
 
-The model runs on Splash (qwen4-35B-A3B, the default), Ollama, mlx_vlm or ds4 (local model servers),
+The model runs on Splash (Muse Glimmer 1.5 30B, the default, or qwen4-35B-A3B), Ollama, mlx_vlm or ds4 (local model servers),
 through aider or pi (coding agents).
 The guard undoes every edit outside the run's test files, and flags placeholder tests such as
 a test that always passes.

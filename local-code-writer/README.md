@@ -4,7 +4,7 @@ A local reasoning model writes the production code of a planned task, the code t
 failing tests pass. Claude checks before the runs that the tests cover the whole plan, splits
 the task into small groups of files, and reviews each run.
 
-The model runs on Splash (qwen4-35B-A3B, the default), on Ollama (the same model, or inkling-2-mini), on
+The model runs on Splash (Muse Glimmer 1.5 30B, the default, or qwen4-35B-A3B), on Ollama (qwen4-35B-A3B or inkling-2-mini), on
 mlx_vlm or on ds4 (local model servers),
 through aider (a coding agent). A guard around
 each run keeps the tests read-only: an edit to any file outside the run's source files fails the

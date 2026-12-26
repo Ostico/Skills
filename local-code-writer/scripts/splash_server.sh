@@ -12,14 +12,16 @@
 # up: starts `splash serve --model local/NAME --model-dir PATH --draft-model DIR --language-only
 # --offline --no-webui --host 127.0.0.1 --port PORT --max-context CTX` and waits until /ready
 # answers and /v1/models lists local/NAME (default 300 s). PATH: --model-dir, else
-# $SPLASH_MODEL_DIR, else the qwen4-35B-A3B UD-Q4_K_XL GGUF in ~/models/gguf; a GGUF file (the
+# $SPLASH_MODEL_DIR, else the Muse Glimmer 1.5 30B Q4_K_M GGUF in ~/models/gguf; a GGUF file (the
 # first shard of a split one) or a folder holding the model. NAME: $SPLASH_NAME, else the file
 # name of PATH in lower case, without .gguf and the -00001-of-0000N shard suffix. DIR, the
-# DFlash2 draft model (speculative decoding: the replies are the model's, only faster):
-# --draft-model, else $SPLASH_DRAFT, else ~/models/drafts/Qwen4-35B-A3B-Dflash2 for a
-# qwen4-35B-A3B model; `none` or no draft for another model starts the server without one.
-# Thinking is the model's (on for qwen4); the sampling is per request, Splash's published default
-# for the family when a request sets none. Logs go to a new file per start,
+# draft model (speculative decoding: the replies are the model's, only faster): --draft-model,
+# else $SPLASH_DRAFT, else ~/models/drafts/Muse-Glimmer-1.5-30B-assistant for a Muse Glimmer 1.5
+# 30B model or ~/models/drafts/Qwen4-35B-A3B-Dflash2 for a qwen4-35B-A3B model; `none` or no
+# draft for another model starts the server without one. Thinking is the model's (on for both);
+# the reasoning effort is max on every request (SPLASH_REASONING_EFFORT gives another; `request`
+# leaves each request its own); the sampling is per request, Splash's published default for the
+# family when a request sets none. Logs go to a new file per start,
 # $LOG_DIR/splash-server-<date>-<time>-<port>.log ($LOG_DIR/current.log links to the newest).
 # A server already ready with local/NAME is left as it is; one ready with another model is
 # refused; one for the port still starting or loading is waited for (and left running, since
@@ -42,12 +44,17 @@
 # log: the path of the newest log ($LOG_DIR/current.log resolved).
 # Splash keys: the server refuses a thinking.key that is a symbolic link (ELOOP); keep it a
 # plain file or a hard link.
-# Speed and memory (qwen4-35B-A3B abliterated UD-Q4_K_XL with its DFlash2 draft, M5 Pro 64 GB,
-# 2026-12, Splash 1.7.7): prefill 2650 tok/s at 1.4k tokens, 2150 at 250k; decode 128 tok/s at
-# 1.4k, 106 at 250k; 26 GB resident, 30 GB at 250k. Ollama on the same GGUF: prefill 1090 to
-# 818, decode 57 to 43, 35 to 38 GiB.
+# Speed and memory, M5 Pro 64 GB, 2026-12. Muse Glimmer 1.5 30B Q4_K_M with its BF16 assistant
+# draft (Splash 1.9.0 or later, effort max): prefill 650 tok/s at 1.4k tokens, 480 at 128k;
+# decode 45 to 60 tok/s on code; 19 GB resident, 21 GB at 128k; about 90 s to start (47 s of
+# it the Neural Engine calibration). qwen4-35B-A3B abliterated UD-Q4_K_XL with its DFlash2 draft
+# (Splash 1.9.1, effort max): prefill 3200 tok/s at 1.4k, 2650 at 380k; decode 110 to 130 tok/s;
+# 25 GB resident, 33 GB at 380k; about 10 s to start. On three real tasks, two rounds, Muse wrote
+# 54% of qwen4's tokens and took 1.55x as long, but none of its 6 runs broke against 3 of qwen4's.
+# Ollama on the qwen4 GGUF: prefill 1090 to 818, decode 57 to 43, 35 to 38 GiB.
 # Environment: SPLASH_PORT (default 8001; ds4 owns 8000, Splash's own default), SPLASH_MODEL_DIR,
 # SPLASH_DRAFT, SPLASH_NAME (NAME; a leading local/ is kept once), SPLASH_CTX (the window in tokens, default 393216),
+# SPLASH_REASONING_EFFORT (default max; `request`: each request's own),
 # SPLASH_MAX_CACHE_DISK (Splash's --max-cache-disk; unset: Splash's default, up to 32 GiB of
 # SSD), SPLASH_LOG_DIR (LOG_DIR, default ~/.splash-server/logs), OLLAMA_HOST (default
 # 127.0.0.1:11434), LTW_STATE_DIR (default ~/.local/state/<skill>, <skill> being the folder
@@ -59,8 +66,10 @@ set -uo pipefail
 # 32k, so the window needs about 340k. Higher: fewer refusals, more KV memory (about 11 KB per
 # token on qwen4, taken only as used). Lower: a session near 262144 can no longer compact.
 PORT=${SPLASH_PORT:-8001} CTX=${SPLASH_CTX:-393216}
-DEFAULT_MODEL=$HOME/models/gguf/qwen4-35B-A3B-abl-ud/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf
-DEFAULT_DRAFT=$HOME/models/drafts/Qwen4-35B-A3B-Dflash2
+DEFAULT_MODEL=$HOME/models/gguf/muse-glimmer-1.5-30B-unc/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf
+MUSE_DRAFT=$HOME/models/drafts/Muse-Glimmer-1.5-30B-assistant
+QWEN4_DRAFT=$HOME/models/drafts/Qwen4-35B-A3B-Dflash2
+EFFORT=${SPLASH_REASONING_EFFORT:-max}
 # The state folder is named after the skill folder this file sits in (local-test-writer or
 # local-code-writer; the real folder, when the skill is installed as a link), so one file
 # serves both skills.
@@ -145,14 +154,17 @@ check_files() {
     fi ;;
   esac
   if [ -n "$missing" ]; then
-    echo "no model at$(printf ' %s' $missing) (give another GGUF file, or set SPLASH_MODEL_DIR). The default one:" >&2
+    echo "no model at$(printf ' %s' $missing) (give another GGUF file, or set SPLASH_MODEL_DIR). The default one, and qwen4-35B-A3B:" >&2
     d=$(dirname "$DEFAULT_MODEL")
+    echo "  hf download AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF $(basename "$DEFAULT_MODEL") --local-dir $d" >&2
+    d=$HOME/models/gguf/qwen4-35B-A3B-abl-ud
     echo "  hf download SC117/Qwen4-35B-A3B-abliterated-UD-GGUF --include 'UD-Q4_K_XL/*.gguf' --local-dir $d && mv $d/UD-Q4_K_XL/*.gguf $d/" >&2
     exit 2
   fi
   if [ "$DRAFT" != none ] && { [ ! -f "$DRAFT/config.json" ] || [ ! -f "$DRAFT/model.safetensors" ]; }; then
-    echo "no DFlash2 draft model in $DRAFT (give another, or none, or set SPLASH_DRAFT). The qwen4-35B-A3B one:" >&2
-    echo "  mkdir -p $DRAFT && for f in config.json model.safetensors; do curl -fL -o $DRAFT/\$f https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/\$f; done" >&2
+    echo "no draft model in $DRAFT (give another, or none, or set SPLASH_DRAFT). The Muse Glimmer 1.5 30B one, and the qwen4-35B-A3B one:" >&2
+    echo "  hf download meta-models/Muse-Glimmer-1.5-30B-assistant config.json model.safetensors --local-dir $MUSE_DRAFT" >&2
+    echo "  mkdir -p $QWEN4_DRAFT && for f in config.json model.safetensors; do curl -fL -o $QWEN4_DRAFT/\$f https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/\$f; done" >&2
     exit 2
   fi
 }
@@ -176,9 +188,14 @@ case $DRAFT in "~/"*) DRAFT=$HOME/${DRAFT#"~/"} ;; esac
 if [ -d "$MODEL" ]; then MODEL=$(cd "$MODEL" && pwd)
 elif [ -f "$MODEL" ]; then MODEL=$(cd "$(dirname "$MODEL")" && pwd)/$(basename "$MODEL"); fi
 if [ -n "${SPLASH_NAME:-}" ]; then NAME=local/${SPLASH_NAME#local/}; else NAME=$(name_of "$MODEL"); fi
-# The qwen4-35B-A3B draft serves that model only; another model gets none unless given one.
+# Each draft serves its own model only (the dflash-*.gguf drafters of Muse are not supported);
+# another model gets none unless given one.
 if [ -z "$DRAFT" ]; then
-  case $NAME in *qwen4-35b-a3b*) DRAFT=$DEFAULT_DRAFT ;; *) DRAFT=none ;; esac
+  case $NAME in
+    *muse-glimmer-1.5-30b*) DRAFT=$MUSE_DRAFT ;;
+    *qwen4-35b-a3b*) DRAFT=$QWEN4_DRAFT ;;
+    *) DRAFT=none ;;
+  esac
 fi
 [ "$DRAFT" = none ] || [ ! -d "$DRAFT" ] || DRAFT=$(cd "$DRAFT" && pwd)
 
@@ -189,6 +206,15 @@ case $cmd in
       have=$(served)
       if [ "$have" = "$NAME" ]; then
         echo "Splash already answering at $URL with $NAME; left as it is (log: $LOG)"
+        # Its effort is the one it started with: say so when it is not the one asked for.
+        eff=$(curl -sf -m 5 "$URL/status" 2> /dev/null | python3 -I -c '
+import json, sys
+try:
+    print("".join(c for c in str(json.load(sys.stdin).get("reasoning_effort") or "request") if c.isprintable()))
+except Exception:
+    pass')
+        [ -z "$eff" ] || [ "$eff" = "$EFFORT" ] ||
+          echo "note: it runs at reasoning effort $eff, not $EFFORT (stop it first to change that)" >&2
         exit 0
       fi
       echo "Splash at $URL serves ${have:-an unknown model}, not $NAME: stop it first (splash_server.sh down)" >&2
@@ -225,6 +251,8 @@ case $cmd in
       args=(--model "$NAME" --model-dir "$MODEL" --language-only --offline --no-webui
         --host 127.0.0.1 --port "$PORT" --max-context "$CTX")
       [ "$DRAFT" = none ] || args+=(--draft-model "$DRAFT")
+      # The flag wins over the variable; `request` drops both, so each request keeps its own.
+      if [ "$EFFORT" = request ]; then unset SPLASH_REASONING_EFFORT; else args+=(--reasoning-effort "$EFFORT"); fi
       [ -z "${SPLASH_MAX_CACHE_DISK:-}" ] || args+=(--max-cache-disk "$SPLASH_MAX_CACHE_DISK")
       # exec, and every stream redirected: no shell is left holding the caller's stdout (a caller
       # in a pipe would wait for the server to stop). $! is then the server's own pid (the
@@ -232,7 +260,7 @@ case $cmd in
       (exec nohup splash serve "${args[@]}") > "$LOG" 2>&1 < /dev/null &
       pid=$!
       echo "$pid" > "$PIDF"
-      echo "starting Splash ($NAME from $MODEL, draft $DRAFT, port $PORT, window $CTX), log: $LOG"
+      echo "starting Splash ($NAME from $MODEL, draft $DRAFT, port $PORT, window $CTX, effort $EFFORT), log: $LOG"
       echo "started pid $pid"
     fi
     for _ in $(seq "$WAIT"); do

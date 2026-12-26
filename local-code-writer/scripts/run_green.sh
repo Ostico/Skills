@@ -13,19 +13,21 @@
 #                [--fix-timeout S]
 #
 # aider only. With no --backend, the backend is splash when --model is not given or names a
-# .gguf file, ollama otherwise (a folder holding a GGUF needs --backend splash). The default is --backend splash with the qwen4-35B-A3B
-# abliterated UD-Q4_K_XL GGUF (window 393216, thinking on, qwen4's sampling, whole edit format;
-# see --backend splash).
+# .gguf file, ollama otherwise (a folder holding a GGUF needs --backend splash). The default is
+# --backend splash with the Muse Glimmer 1.5 30B Q4_K_M GGUF and its assistant draft (window
+# 393216, thinking on at effort max, Splash's sampling for the family, whole edit format; see
+# --backend splash). The qwen4-35B-A3B abliterated UD-Q4_K_XL GGUF runs with --model PATH: about
+# 1.5x faster, but it broke half its runs where Muse broke none (2026-12, three tasks, two rounds).
 # --backend splash: NAME is the GGUF file (the first shard of a split one; default
 # $SPLASH_MODEL_DIR, else the one in ~/models/gguf that scripts/splash_server.sh names), served
-# by `splash serve` on 127.0.0.1:$SPLASH_PORT (default 8001) with its DFlash2 draft model
-# ($SPLASH_DRAFT; the replies are the model's, decoded about twice as fast as on Ollama) and a
+# by `splash serve` on 127.0.0.1:$SPLASH_PORT (default 8001) with the model's draft
+# ($SPLASH_DRAFT; the replies are the model's, decoded faster) and a
 # window of --num-ctx (default 393216). The run talks to it as openai/local/<name>. When the
 # server does not answer, the run starts it once it has its GPU turn and stops it when it ends
 # (--keep-server keeps it); a server already answering with that model is used and left
 # running (its window must equal --num-ctx), one serving another model stops the run (exit 2).
 # Thinking is the model's, so --think is refused. Missing model or draft files stop the run
-# before the GPU wait (exit 2), with the commands that fetch them. Ollama serves the same GGUF
+# before the GPU wait (exit 2), with the commands that fetch them. Ollama serves the qwen4 GGUF
 # with --backend ollama --model qwen4-35b-a3b-abl-ud:q4_k_xl, at about half the speed.
 # --backend mlx: NAME is the folder of an MLX model (default $MLX_MODEL; there is no default
 # model), served by mlx_vlm.server on
@@ -156,9 +158,9 @@ if [ -z "$BACKEND" ]; then
   case $MODEL in '' | *.[gG][gG][uU][fF]) BACKEND=splash ;; *) BACKEND=ollama ;; esac
   BACKEND_NOTE=" (the default backend; pass --backend ollama for --think)"
 fi
-# The default model: qwen4-35B-A3B (an abliterated build of Unsloth's dynamic UD-Q4_K_XL GGUF)
-# on Splash (393216-token window), or the same GGUF imported into Ollama (262144-token window), with thinking
-# on. --backend mlx has no default model (pass the folder, or set MLX_MODEL); its window
+# The default model: Muse Glimmer 1.5 30B Q4_K_M on Splash (393216-token window); on Ollama,
+# qwen4-35B-A3B (an abliterated build of Unsloth's dynamic UD-Q4_K_XL GGUF, 262144-token window),
+# with thinking on. --backend mlx has no default model (pass the folder, or set MLX_MODEL); its window
 # defaults to the server's 262144.
 # Splash: SPLASH_GGUF is the file (empty: splash_server.sh's default), MODEL the id it serves.
 SPLASH_GGUF=''
@@ -177,9 +179,10 @@ elif [ "$BACKEND" = mlx ]; then
   [ -n "$MODEL" ] || { echo "--backend mlx has no default model: pass --model DIR or set MLX_MODEL" >&2; exit 2; }
 fi
 # qwen4 writes a new file whole even when asked for SEARCH/REPLACE blocks, and aider then applies
-# nothing (measured 2026-12): a qwen4 model gets the whole edit format unless --edit-format says.
+# nothing (measured 2026-12): a qwen4 model gets the whole edit format unless --edit-format says;
+# so does Muse Glimmer, measured with it only.
 if [ -z "$EDIT_FORMAT" ]; then
-  case $MODEL in *qwen4*) EDIT_FORMAT=whole ;; *) EDIT_FORMAT=diff ;; esac
+  case $MODEL in *qwen4* | *muse-glimmer*) EDIT_FORMAT=whole ;; *) EDIT_FORMAT=diff ;; esac
 fi
 [ -n "$BRIEF" ] && [ -n "$MODEL" ] && [ -n "$NUM_CTX" ] && [ ${#WRITE[@]} -gt 0 ] || usage
 [ -n "$TEST_CMD" ] || { echo "--test-cmd is required: the tests are the check" >&2; exit 2; }
@@ -204,7 +207,7 @@ case $BACKEND in
     export MLX_PORT OPENAI_API_BASE=http://127.0.0.1:$MLX_PORT/v1
     export OPENAI_API_KEY=${OPENAI_API_KEY:-local} ;;
   splash) PROVIDER=openai
-    [ -z "$THINK" ] || refuse --think "with --backend splash$BACKEND_NOTE thinking is the model's (on for qwen4)"
+    [ -z "$THINK" ] || refuse --think "with --backend splash$BACKEND_NOTE thinking is the model's (on for qwen4 and Muse Glimmer)"
     [ -z "$DS4_DIR" ] || { echo "--ds4-dir needs --backend openai" >&2; exit 2; }
     SPLASH_PORT=${SPLASH_PORT:-8001}
     case $SPLASH_PORT in '' | *[!0-9]*) echo "SPLASH_PORT: a port number, not '$SPLASH_PORT'" >&2; exit 2 ;; esac
